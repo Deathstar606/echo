@@ -69,12 +69,27 @@ const ROUTER_FEW_SHOT_EXAMPLES = Object.freeze([
   },
 ]);
 
-function formatSerializedTables(tables = []) {
-  const serialized = (Array.isArray(tables) ? tables : []).map((t) =>
-    t && t.columns && !t.schema
-      ? t
-      : serializeTableForPrompt(t, { includeMutability: true })
+function formatSerializedTables(tables = [], targetTableNames = []) {
+  const tableList = Array.isArray(tables) ? tables : [];
+  const targetSet = new Set(
+    (Array.isArray(targetTableNames) ? targetTableNames : [])
+      .map((name) => String(name || '').trim().toLowerCase())
+      .filter(Boolean)
   );
+  const serialized = tableList.map((t, idx) => {
+    if (t && t.columns && !t.schema) {
+      return t;
+    }
+    const tNameLower = String(t?.tableName || t?.table || '').trim().toLowerCase();
+    const isFull =
+      targetSet.size > 0
+        ? targetSet.has(tNameLower)
+        : tableList.length <= 3 || idx < 3;
+    return serializeTableForPrompt(t, {
+      includeMutability: true,
+      compact: !isFull,
+    });
+  });
   return JSON.stringify({
     schema_rule: SCHEMA_TRUTH_PRECEDENCE_RULE,
     tables: serialized,
@@ -133,6 +148,7 @@ function buildCacheOrderedPrompt({
   entity = 'user',
   toolDefinitions = null,
   tables = [],
+  targetTableNames = [],
   fewShotExamples = null,
   memoryTurns = [],
   rrfChunks = [],
@@ -176,7 +192,7 @@ function buildCacheOrderedPrompt({
     role: 'static',
     kind: 'table_metadata',
     protected: true,
-    content: `WORKSPACE TABLE METADATA:\n${formatSerializedTables(tables)}`,
+    content: `WORKSPACE TABLE METADATA:\n${formatSerializedTables(tables, targetTableNames)}`,
   });
 
   if (Array.isArray(fewShotExamples) && fewShotExamples.length > 0) {

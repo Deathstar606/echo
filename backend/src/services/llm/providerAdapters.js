@@ -330,7 +330,7 @@ async function callOpenAICompatible({
   }
   messages.push({ role: 'user', content: effectiveUserPrompt });
 
-  const resolvedMaxTokens =
+  let resolvedMaxTokens =
     Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
       ? Math.round(Number(maxTokens))
       : 2048;
@@ -342,15 +342,18 @@ async function callOpenAICompatible({
       ? Math.round(Number(timeoutMs))
       : env.llmTimeoutMs || 18000;
 
+  const requestMessages = messages.map((m) => ({ ...m }));
+
   let includeResponseFormat = Boolean(expectJson);
   // gpt-oss reasoning models burn max_tokens on chain-of-thought; low effort keeps answers
   // inside the budget and cuts latency/tokens. Dropped automatically if the endpoint rejects it.
   let includeReasoningEffort = /gpt-oss/i.test(String(model));
+  let appendedNoNativeToolHint = false;
 
-  for (let compatAttempt = 0; compatAttempt < 3; compatAttempt += 1) {
+  for (let compatAttempt = 0; compatAttempt < 4; compatAttempt += 1) {
     const bodyObj = {
       model,
-      messages,
+      messages: requestMessages,
       temperature: resolvedTemperature,
       max_tokens: resolvedMaxTokens,
     };
@@ -395,14 +398,38 @@ async function callOpenAICompatible({
         data?.message ||
         `Request failed with status ${response.status}`;
 
+      const otpmMatch =
+        response.status === 429 &&
+        apiMsg.match(/output tokens per minute\s*\(OTPM\):\s*Limit\s+(\d+)/i);
+      if (otpmMatch) {
+        const otpmLimit = Number(otpmMatch[1]);
+        const safeCap = Math.max(256, Math.floor(otpmLimit * 0.85));
+        if (Number.isFinite(safeCap) && safeCap < resolvedMaxTokens) {
+          resolvedMaxTokens = safeCap;
+          continue;
+        }
+      }
       if (response.status === 400 && includeReasoningEffort && /reasoning/i.test(apiMsg)) {
         includeReasoningEffort = false;
         continue;
       }
       if (
         response.status === 400 &&
+        !appendedNoNativeToolHint &&
+        /(tool choice is none|called a tool|tool_use_failed|function call)/i.test(apiMsg)
+      ) {
+        appendedNoNativeToolHint = true;
+        requestMessages.unshift({
+          role: 'system',
+          content:
+            'IMPORTANT: Return a single raw JSON object as plain assistant text. Do NOT invoke native function-calling or tool-calling APIs.',
+        });
+        continue;
+      }
+      if (
+        response.status === 400 &&
         includeResponseFormat &&
-        /(response_format|json_object|json_schema|not supported|unsupported|failed to generate json|json_validate_failed)/i.test(
+        /(response_format|json_object|json_schema|not supported|unsupported|failed to generate json|json_validate_failed|valid json|json)/i.test(
           apiMsg
         )
       ) {
@@ -443,14 +470,24 @@ async function callOpenAICompatible({
       emptyErr.retryable = true;
       throw emptyErr;
     }
-    if (data?.choices?.[0]?.finish_reason === 'length' && expectJson) {
-      let complete = true;
+    if (expectJson) {
+      let validJsonNow = true;
       try {
         JSON.parse(sanitizedText);
       } catch {
-        complete = false;
+        validJsonNow = false;
       }
-      if (!complete) {
+      if (!validJsonNow && compatAttempt < 2) {
+        if (includeReasoningEffort) {
+          includeReasoningEffort = false;
+          continue;
+        }
+        if (includeResponseFormat) {
+          includeResponseFormat = false;
+          continue;
+        }
+      }
+      if (!validJsonNow && data?.choices?.[0]?.finish_reason === 'length') {
         const truncErr = new AppError(
           `[${provider}:${model}] Output truncated at max_tokens=${resolvedMaxTokens} before completing JSON.`,
           502

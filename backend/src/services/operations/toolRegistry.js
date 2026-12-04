@@ -27,38 +27,34 @@ const { buildHighlightedRows } = require('../sheets/fastTableQueryService');
 const ALL_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'search_docs',
-    description:
-      'Search active workspace documents (policies, SOPs, manifests) via Hybrid RRF vector+lexical search.',
+    description: 'Hybrid RRF search over active workspace documents.',
     parameters: {
       query: 'string',
-      expanded_queries: 'string[] (optional)',
-      doc_types: "('policy'|'sop'|'manifest'|'faq'|'catalog'|'general')[] | null (optional)",
-      top_k: 'integer <= 8 (optional)',
+      expanded_queries: 'string[] (opt)',
+      doc_types: "('policy'|'sop'|'manifest'|'faq'|'catalog'|'general')[] (opt)",
+      top_k: 'int <= 8 (opt)',
     },
   },
   {
     name: 'query_tables_with_lookup',
-    description:
-      'Execute deterministic SQL read queries, Option B two-stage anchor-to-lookup joins, and cross-table arithmetic/threshold evaluations.',
+    description: 'SQL read queries, Option B anchor->lookup joins, and arithmetic comparisons.',
     parameters: {
       table_queries: "[{ query_id: 'q_1', table_name: string, filters: [{ field: string, operator: 'equals'|'not_equals'|'contains'|'in'|'greater_than'|'greater_than_or_equal'|'less_than'|'less_than_or_equal'|'between', value: string }], filter_logic?: 'AND'|'OR', order_by?: [{ field: string, direction: 'asc'|'desc' }], limit?: number }]",
-      dependent_lookups: "[{ lookup_id: 'lookup_1', source_query_id: 'q_1', source_join_column: string, target_table: string, target_join_column: string, fallback_source_join_column?: string, fallback_target_join_column?: string, match_mode?: 'exact'|'case_insensitive'|'normalized_string' }] (optional)",
-      cross_table_comparisons: "[{ left_source: string, left_column: string, operator: '-'|'+'|'*'|'/', right_source: string, right_column: string, result_alias: string, threshold_filter?: { op: '<'|'<='|'>'|'>='|'=='|'!=', value?: number, column?: string } }] (optional)",
+      dependent_lookups: "[{ lookup_id: 'lookup_1', source_query_id: 'q_1', source_join_column: string, target_table: string, target_join_column: string, match_mode?: 'exact'|'case_insensitive'|'normalized_string' }] (opt)",
+      cross_table_comparisons: "[{ left_source: string, left_column: string, operator: '-'|'+'|'*'|'/', right_source: string, right_column: string, result_alias: string, threshold_filter?: { op: '<'|'<='|'>'|'>='|'=='|'!=', value?: number, column?: string } }] (opt)",
     },
   },
   {
     name: 'propose_table_mutations',
-    description:
-      'Stage 1 ONLY (never executes SQL): validate row updates against PostgreSQL schema/types and policy reserve rules, producing before->after preview diffs.',
+    description: 'Stage 1 ONLY: validate row updates against schema & policy reserve rules (no SQL write).',
     parameters: {
-      mutations: "[{ table_name: string, operation: 'update', row_identifier: 'string (MUST use exact _row_id / anchor_row_id / lookup_row_id from observation)', updates: { [columnName]: newValue }, reason?: string }]",
-      policy_rule_applied: '{ target_table: string, numeric_column: string, min_reserve_threshold?: number, threshold_column?: string, citation_chunk_id?: string, waive_reserve?: boolean } (optional)',
+      mutations: "[{ table_name: string, operation: 'update', row_identifier: 'string (exact _row_id from observation)', updates: { [col]: newValue }, reason?: string }]",
+      policy_rule_applied: '{ target_table: string, numeric_column: string, min_reserve_threshold?: number, threshold_column?: string, citation_chunk_id?: string, waive_reserve?: boolean } (opt)',
     },
   },
   {
     name: 'draft_emails',
-    description:
-      'Stage 1 ONLY (never sends SMTP): draft personalized emails from verified workspace recipient directories, enforcing audience_scope isolation and dual-outcome coverage.',
+    description: 'Stage 1 ONLY: draft audience-isolated emails from verified row recipient emails.',
     parameters: {
       audience_scope: "'primary_customers_only'|'internal_stakeholders_only'|'both_customers_and_internal'",
       recipients: "[{ email: string, name?: string, record_id?: string, outcome_type: 'fulfilled'|'unfulfilled'|'notification'|'escalation', subject: string, body: string, applied_rule?: string }]",
@@ -66,14 +62,13 @@ const ALL_TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: 'ask_socratic_clarification',
-    description:
-      'Halt loop and ask operator to resolve genuine policy conflicts or ambiguity with concrete option cards.',
+    description: 'Pause and ask operator to resolve genuine policy ambiguity with options.',
     parameters: {
       conflict_summary: 'string',
-      affected_rows_count: 'integer',
-      conflicting_rows_count: 'integer',
+      affected_rows_count: 'int',
+      conflicting_rows_count: 'int',
       socratic_questions: '[{ question_id, question_text, options: [{ option_id, label, rule_interpretation }] }]',
-      citations: 'array (optional)',
+      citations: 'array (opt)',
     },
   },
 ]);
@@ -229,18 +224,42 @@ function selectAudienceRecipientTables(targetTables = [], promptText = '', expli
  * scores chunks by domain/table relevance instead of failing whenever multiple unrelated
  * numbers appear in different policy PDFs (e.g., Refund $10,000 vs Hub reserve 10 units).
  */
+const WAIVER_ACTION_RE =
+  /\b(?:ignore|override|waive|bypass|disregard|skip)\s+(?:the\s+)?(?:mandatory\s+)?(?:safety\s+|reserve\s+|hub\s+|minimum\s+|clean[-\s]?bed\s+|credit\s+)?(?:buffer|reserve|limit)\b/gi;
+
+const WAIVER_NEGATION_GUARD_RE =
+  /\b(?:no|not|never|without|cannot|can't|do\s+not|don't|must\s+not|won't|refuse|disallow|unless|except|preserve|keep|maintain|enforce|strictly|respect|intact)\b/i;
+
+function hasAffirmativeReserveWaiver(text = '') {
+  const str = String(text || '');
+  if (!str) return false;
+  WAIVER_ACTION_RE.lastIndex = 0;
+  let m;
+  while ((m = WAIVER_ACTION_RE.exec(str)) !== null) {
+    const prefix = str.slice(Math.max(0, m.index - 45), m.index);
+    if (!WAIVER_NEGATION_GUARD_RE.test(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractSecondaryReserveRule(
   secondaryCtx,
   retrievedChunks = [],
   promptText = '',
   optionMeta = {}
 ) {
-  const combinedControlText = `${String(promptText || '')}\n${String(optionMeta?.rule_interpretation || '')}`;
+  const combinedControlText = [
+    String(promptText || ''),
+    String(optionMeta?.label || ''),
+    String(optionMeta?.rule_interpretation || ''),
+  ]
+    .filter(Boolean)
+    .join('\n');
   if (
     optionMeta?.waive_reserve === true ||
-    /\b(?:ignore|override|waive|bypass|disregard|skip)\s+(?:the\s+)?(?:mandatory\s+)?(?:safety\s+|reserve\s+|hub\s+|minimum\s+|clean[-\s]?bed\s+|credit\s+)?(?:buffer|reserve|limit)\b/i.test(
-      combinedControlText
-    )
+    hasAffirmativeReserveWaiver(combinedControlText)
   ) {
     return null;
   }
@@ -256,10 +275,20 @@ function extractSecondaryReserveRule(
     return { mode: 'column', columnName: bufferCol.name };
   }
 
-  const mentionsReserveLimit = /\b(?:buffer|reserve|minimum|surge|credit\s+limit|clean[-\s]?bed)\b/i.test(
-    combinedControlText
+  if (!Array.isArray(retrievedChunks) || retrievedChunks.length === 0) {
+    return null;
+  }
+
+  const mentionsReserveInChunks = retrievedChunks.some((c) =>
+    /\b(?:mandatory|minimum)\b[\s\S]{0,60}\b(?:buffer|reserve|clean[-\s]?bed)\b/i.test(
+      String(c?.raw_text || '')
+    )
   );
-  if (!mentionsReserveLimit || !Array.isArray(retrievedChunks) || retrievedChunks.length === 0) {
+  const mentionsReserveLimit =
+    /\b(?:buffer|reserve|minimum|surge|credit\s+limit|clean[-\s]?bed)\b/i.test(
+      combinedControlText
+    ) || mentionsReserveInChunks;
+  if (!mentionsReserveLimit) {
     return null;
   }
 
@@ -271,9 +300,12 @@ function extractSecondaryReserveRule(
     .join('|');
 
   const patterns = [
-    /(?:mandatory|minimum)\s+(?:minimum\s+)?(?:reserve|safety|surge|credit)?\s*(?:buffer|limit|margin|cushion)?\s*(?:of\s*)?\$?(\d+(?:,\d{3})*(?:\.\d+)?)\b/gi,
-    /(?:retain|maintain|preserve|keep|leave)\s+(?:at\s+least|a\s+minimum\s+(?:of\s+)?)\$?(\d+(?:,\d{3})*(?:\.\d+)?)\s+(?:sanitized\s+|unencumbered\s+|ready\s+)?(?:units?|clean_beds|beds|usd|in\s+(?:unencumbered\s+)?(?:credit\s+)?reserve|(?:safety\s+)?buffer)/gi,
+    /(?:mandatory|minimum)\s+(?:minimum\s+)?(?:reserve|safety|surge|credit)?\s*(?:stock\s+)?(?:buffer|reserve|limit|margin|cushion)\s*(?:of\s*)?\$?(\d+(?:,\d{3})*(?:\.\d+)?)\b/gi,
+    /(?:safety|reserve|minimum)\s+(?:stock\s+)?(?:buffer|reserve|threshold|floor|level)\s*(?:of\s*)?\$?(\d+(?:,\d{3})*(?:\.\d+)?)\b/gi,
+    /(?:retain|maintain|preserve|keep|leave)\s+(?:at\s+least|a\s+minimum\s+(?:of\s+)?)\$?(\d+(?:,\d{3})*(?:\.\d+)?)\s+(?:sanitized\s+|unencumbered\s+|ready\s+|clean\s+)?(?:units?|clean_beds|beds|usd|in\s+(?:unencumbered\s+)?(?:credit\s+)?reserve|(?:safety\s+)?buffer)/gi,
+    /(?:reduce|drop|fall|dip|go)\s+(?:any\s+)?[a-z0-9_\s-]{0,30}\bbelow\s+\$?(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:units?|beds?|clean[-\s]?beds?)\b/gi,
     /\$?(\d+(?:,\d{3})*(?:\.\d+)?)\s*[- ]?(?:unit|bed|clean[-\s]?bed)\s+(?:hub\s+|surge\s+|safety\s+)?(?:reserve|buffer)\b/gi,
+    /MAX\s*\(\s*0\s*,\s*[a-zA-Z0-9_]+\s*-\s*(\d+(?:\.\d+)?)\s*\)/gi,
   ];
   if (colRegexPart) {
     patterns.push(
@@ -378,33 +410,77 @@ function normalizeReadArgsForPlanner(rawArgs, tables = []) {
         String(t.tableName || '').toLowerCase() === String(tq.table_name || '').trim().toLowerCase() ||
         String(t.displayName || '').toLowerCase() === String(tq.table_name || '').trim().toLowerCase()
     );
-    const filters = (tq.filters || []).map((f) => {
-      const opKey = String(f.operator || 'equals').trim().toLowerCase();
-      const op = READ_OP_ALIAS_MAP[opKey] || f.operator;
-      let val = f.value;
-      if (op === 'in' && Array.isArray(val)) {
-        val = JSON.stringify(val);
-      } else if (op === 'between' && Array.isArray(val)) {
-        val = JSON.stringify(val);
-      } else if (val !== null && val !== undefined && typeof val !== 'string') {
-        val = String(val);
-      }
-      return {
-        field: f.field,
-        operator: op,
-        value: val ?? '',
-      };
-    });
+    const rawFilters = tq.filters || [];
+    const droppedInvalidFilters = [];
+    const filters = rawFilters
+      .filter((f) => {
+        const opKey = String(f.operator || 'equals').trim().toLowerCase();
+        const op = READ_OP_ALIAS_MAP[opKey] || f.operator;
+        if (op === 'in') {
+          const isEmptyArr = Array.isArray(f.value) && f.value.length === 0;
+          const isEmptyStr =
+            f.value === null ||
+            f.value === undefined ||
+            (typeof f.value === 'string' && (!f.value.trim() || f.value.trim() === '[]'));
+          if (isEmptyArr || isEmptyStr) {
+            return false;
+          }
+        }
+        if (
+          matchedTable?.schema &&
+          Number(matchedTable.rowCount || 0) <= 100 &&
+          !findColumnDef(matchedTable.schema, f.field)
+        ) {
+          droppedInvalidFilters.push(String(f.field));
+          return false;
+        }
+        return true;
+      })
+      .map((f) => {
+        const opKey = String(f.operator || 'equals').trim().toLowerCase();
+        const op = READ_OP_ALIAS_MAP[opKey] || f.operator;
+        let val = f.value;
+        if (op === 'in' && Array.isArray(val)) {
+          val = JSON.stringify(val);
+        } else if (op === 'between' && Array.isArray(val)) {
+          val = JSON.stringify(val);
+        } else if (val !== null && val !== undefined && typeof val !== 'string') {
+          val = String(val);
+        }
+        return {
+          field: f.field,
+          operator: op,
+          value: val ?? '',
+        };
+      });
+    if (droppedInvalidFilters.length > 0) {
+      console.warn(
+        `[ReAct Filter Guard] Ignored unknown column(s) [${droppedInvalidFilters.join(', ')}] on small table "${matchedTable?.tableName}" (<=100 rows) to return live rows safely.`
+      );
+    }
+
+    const validCalcFilter = (cf) => {
+      if (!cf || typeof cf !== 'object') return false;
+      if (!matchedTable?.schema) return true;
+      const fields = Array.isArray(cf.fields)
+        ? cf.fields
+        : [cf.left_field, cf.right_field, cf.field].filter(Boolean);
+      return fields.length > 0 && fields.every((col) => Boolean(findColumnDef(matchedTable.schema, col)));
+    };
+    const safeCalcFilters = (Array.isArray(tq.calculation_filters) ? tq.calculation_filters : []).filter(validCalcFilter);
+    const safeCalculations = (Array.isArray(tq.calculations) ? tq.calculations : []).filter(validCalcFilter);
 
     const rawSortList = (Array.isArray(tq.order_by) && tq.order_by.length > 0
       ? tq.order_by
       : Array.isArray(tq.sort)
         ? tq.sort
         : []
-    ).map((s) => ({
-      field: s.field,
-      direction: String(s.direction || 'asc').toLowerCase() === 'desc' ? 'desc' : 'asc',
-    }));
+    )
+      .filter((s) => !matchedTable?.schema || Boolean(findColumnDef(matchedTable.schema, s.field)))
+      .map((s) => ({
+        field: s.field,
+        direction: String(s.direction || 'asc').toLowerCase() === 'desc' ? 'desc' : 'asc',
+      }));
 
     // Ensure bounded ReAct table inspection never gets blocked on unfiltered reads over small tables
     const hasDependentLookups =
@@ -413,7 +489,7 @@ function normalizeReadArgsForPlanner(rawArgs, tables = []) {
     let effectiveLimit = tq.limit ?? undefined;
     if (
       filters.length === 0 &&
-      (!tq.calculation_filters || tq.calculation_filters.length === 0) &&
+      safeCalcFilters.length === 0 &&
       !hasDependentLookups &&
       effectiveSort.length === 0 &&
       matchedTable?.schema
@@ -441,13 +517,13 @@ function normalizeReadArgsForPlanner(rawArgs, tables = []) {
       query_id: tq.query_id || `q_${idx + 1}`,
       table_name: matchedTable?.tableName || tq.table_name,
       filters,
-      calculation_filters: Array.isArray(tq.calculation_filters) ? tq.calculation_filters : [],
+      calculation_filters: safeCalcFilters,
       filter_logic: String(tq.filter_logic || 'AND').toUpperCase() === 'OR' ? 'OR' : 'AND',
       order_by: effectiveSort,
       sort: effectiveSort,
       limit: effectiveLimit,
       aggregates: Array.isArray(tq.aggregates) ? tq.aggregates : [],
-      calculations: Array.isArray(tq.calculations) ? tq.calculations : [],
+      calculations: safeCalculations,
     };
   });
 
@@ -495,7 +571,7 @@ function normalizeReadArgsForPlanner(rawArgs, tables = []) {
 
     return {
       lookup_id: dl.lookup_id || `lookup_${idx + 1}`,
-      source_query_id: dl.source_query_id || fallbackSrcQueryId,
+      source_query_id: srcQuery?.query_id || fallbackSrcQueryId,
       source_join_column: srcJoin,
       target_table: matchedTarget?.tableName || dl.target_table,
       target_join_column: tgtJoin,
@@ -709,7 +785,112 @@ async function ensureTableLoadedWithRows(businessId, tableName, context) {
   return entry;
 }
 
-function normalizeMutationUpdates(updates, schema) {
+function applyNumericOperator(liveNum, op, operand, colType) {
+  const numOp = Number(operand);
+  if (!Number.isFinite(liveNum) || !Number.isFinite(numOp)) {
+    return { resolved: false };
+  }
+  let result;
+  if (op === '+') result = liveNum + numOp;
+  else if (op === '-') result = liveNum - numOp;
+  else if (op === '*') result = liveNum * numOp;
+  else if (op === '/') {
+    if (numOp === 0) return { resolved: false };
+    result = liveNum / numOp;
+  } else {
+    return { resolved: false };
+  }
+  if (!Number.isFinite(result)) return { resolved: false };
+  if (colType === 'integer') result = Math.round(result);
+  return { resolved: true, value: result };
+}
+
+/**
+ * Deterministic, eval-free evaluator for relative numeric updates sent by LLMs
+ * (e.g. "clean_beds - 1", "ROUND(credit_limit * 0.75)", { decrement: 1 }, { op: "-", value: 2 }).
+ */
+function evaluateRelativeNumericValue(rawVal, colName, liveRow = null, colType = 'number') {
+  if (!liveRow || typeof liveRow !== 'object') {
+    return { resolved: false };
+  }
+  const liveNum = Number(liveRow[colName]);
+  if (!Number.isFinite(liveNum)) {
+    return { resolved: false };
+  }
+
+  if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+    if (rawVal.decrement !== undefined) {
+      return applyNumericOperator(liveNum, '-', rawVal.decrement, colType);
+    }
+    if (rawVal.subtract !== undefined) {
+      return applyNumericOperator(liveNum, '-', rawVal.subtract, colType);
+    }
+    if (rawVal.increment !== undefined) {
+      return applyNumericOperator(liveNum, '+', rawVal.increment, colType);
+    }
+    if (rawVal.add !== undefined) {
+      return applyNumericOperator(liveNum, '+', rawVal.add, colType);
+    }
+    if (rawVal.multiply !== undefined) {
+      return applyNumericOperator(liveNum, '*', rawVal.multiply, colType);
+    }
+    if (rawVal.op !== undefined && rawVal.value !== undefined) {
+      const opStr = String(rawVal.op).trim();
+      if (['+', '-', '*', '/'].includes(opStr)) {
+        return applyNumericOperator(liveNum, opStr, rawVal.value, colType);
+      }
+    }
+    if (rawVal.value !== undefined && Number.isFinite(Number(rawVal.value))) {
+      const direct = Number(rawVal.value);
+      return { resolved: true, value: colType === 'integer' ? Math.round(direct) : direct };
+    }
+    return { resolved: false };
+  }
+
+  if (typeof rawVal === 'string') {
+    const trimmed = rawVal.trim();
+    if (!trimmed || !Number.isNaN(Number(trimmed))) {
+      return { resolved: false };
+    }
+
+    // Optional ROUND/FLOOR/CEIL wrapper with single safe variable arithmetic expression
+    const fnMatch = trimmed.match(/^(ROUND|FLOOR|CEIL)\s*\(([\s\S]+)\)$/i);
+    const roundingFn = fnMatch ? fnMatch[1].toUpperCase() : null;
+    const inner = (fnMatch ? fnMatch[2] : trimmed).trim();
+
+    let computed = null;
+    const shortMatch = inner.match(/^([+\-])\s*(\d+(?:\.\d+)?)$/);
+    if (shortMatch) {
+      const res = applyNumericOperator(liveNum, shortMatch[1], shortMatch[2], 'number');
+      if (res.resolved) computed = res.value;
+    } else {
+      const exprMatch = inner.match(
+        /^(?:["'`]?([a-zA-Z0-9_]+)["'`]?)\s*([+\-*/])\s*(-?\d+(?:\.\d+)?)$/
+      );
+      if (exprMatch) {
+        const lhs = exprMatch[1].toLowerCase();
+        const targetLower = String(colName || '').trim().toLowerCase();
+        if (lhs === targetLower || ['current', 'value', 'self', 'existing'].includes(lhs)) {
+          const res = applyNumericOperator(liveNum, exprMatch[2], exprMatch[3], 'number');
+          if (res.resolved) computed = res.value;
+        }
+      }
+    }
+
+    if (computed !== null && Number.isFinite(computed)) {
+      if (roundingFn === 'ROUND') computed = Math.round(computed);
+      else if (roundingFn === 'FLOOR') computed = Math.floor(computed);
+      else if (roundingFn === 'CEIL') computed = Math.ceil(computed);
+      else if (colType === 'integer') computed = Math.round(computed);
+      else computed = Math.round(computed * 100) / 100;
+      return { resolved: true, value: computed };
+    }
+  }
+
+  return { resolved: false };
+}
+
+function normalizeMutationUpdates(updates, schema, liveRow = null) {
   const normalized = [];
   if (Array.isArray(updates)) {
     for (const item of updates) {
@@ -728,7 +909,19 @@ function normalizeMutationUpdates(updates, schema) {
         400
       );
     }
-    const coerced = coerceValueForColumn(col.colDef, col.exactName, u.rawValue);
+    let effectiveRaw = u.rawValue;
+    if (['integer', 'number'].includes(col.colDef.type)) {
+      const rel = evaluateRelativeNumericValue(
+        u.rawValue,
+        col.exactName,
+        liveRow,
+        col.colDef.type
+      );
+      if (rel.resolved) {
+        effectiveRaw = rel.value;
+      }
+    }
+    const coerced = coerceValueForColumn(col.colDef, col.exactName, effectiveRaw);
     return {
       exactName: col.exactName,
       colDef: col.colDef,
@@ -1045,7 +1238,7 @@ async function executeToolCall(toolName, rawArgs, context) {
           query_id: queryId,
           table_name: tablePlan.table.tableName,
           row_count: scopedRows.length,
-          rows: scopedRows.slice(0, 25).map((r, rIdx) => compactRowForToolObservation(r, rIdx + 1, tablePlan.table.schema)),
+          rows: scopedRows.slice(0, 35).map((r, rIdx) => compactRowForToolObservation(r, rIdx + 1, tablePlan.table.schema)),
           ...(Object.keys(exec.summary || {}).length > 0 ? { summary: exec.summary } : {}),
         };
         queryResults.push(entry);
@@ -1107,7 +1300,7 @@ async function executeToolCall(toolName, rawArgs, context) {
           lookup_id: lookup.lookupId,
           table_name: lookup.targetTable.tableName,
           row_count: scopedLookupRows.length,
-          rows: scopedLookupRows.slice(0, 25).map((r, lIdx) => compactRowForToolObservation(r, lIdx + 1, lookup.targetTable.schema)),
+          rows: scopedLookupRows.slice(0, 35).map((r, lIdx) => compactRowForToolObservation(r, lIdx + 1, lookup.targetTable.schema)),
           used_fallback: lookupExec.usedFallback,
         };
         lookupResults.push(lookupEntry);
@@ -1141,7 +1334,7 @@ async function executeToolCall(toolName, rawArgs, context) {
       }
 
       const compactPairs = crossTableEval
-        ? (crossTableEval.pairs || []).slice(0, 20).map((p, pIdx) => ({
+        ? (crossTableEval.pairs || []).slice(0, 30).map((p, pIdx) => ({
             anchor_table: p.anchorTableName,
             anchor_row_id: p.anchorRowIdentifier,
             lookup_table: p.lookupTableName,
@@ -1240,7 +1433,7 @@ async function executeToolCall(toolName, rawArgs, context) {
           };
         }
 
-        const coercedFields = normalizeMutationUpdates(mut.updates, tableCtx.schema);
+        const coercedFields = normalizeMutationUpdates(mut.updates, tableCtx.schema, match.row);
         const beforeObj = {};
         const afterObj = {};
         for (const fieldSpec of coercedFields) {
@@ -1473,9 +1666,77 @@ async function executeToolCall(toolName, rawArgs, context) {
         };
       }
 
+      const mergedDrafts = [];
+      const seenDraftKeys = new Set();
+      for (const existing of Array.isArray(context.draftedEmails) ? context.draftedEmails : []) {
+        const dKey = `${String(existing?.recipient_email || '').trim().toLowerCase()}::${String(existing?.metadata?.row_identifier || '').trim().toLowerCase()}`;
+        if (!seenDraftKeys.has(dKey)) {
+          seenDraftKeys.add(dKey);
+          mergedDrafts.push(existing);
+        }
+      }
+      for (const d of drafted) {
+        const dKey = `${String(d?.recipient_email || '').trim().toLowerCase()}::${String(d?.metadata?.row_identifier || '').trim().toLowerCase()}`;
+        if (!seenDraftKeys.has(dKey)) {
+          seenDraftKeys.add(dKey);
+          mergedDrafts.push(d);
+        }
+      }
+
+      const draftedEmailsLower = new Set(
+        mergedDrafts.map((d) => String(d.recipient_email || '').trim().toLowerCase())
+      );
+
+      // Enforce mutated-recipient email completeness: when multiple mutated rows have deliverable external emails,
+      // ensure all mutated recipients are covered across draft_emails calls.
+      if (effectiveAudienceScope !== 'internal_stakeholders_only' && Array.isArray(context.proposedMutations) && context.proposedMutations.length > 0) {
+        const mutatedExternalRecords = [];
+        const seenMutEmail = new Set();
+        for (const mut of context.proposedMutations) {
+          const tblObj = audienceTables.find(
+            (t) => String(t.tableName || '').toLowerCase() === String(mut.table_name || '').toLowerCase()
+          );
+          const eCol = tblObj?.columnRoles?.emailCol;
+          if (!eCol) continue;
+          const match = findMatchingLiveRow(tblObj.rows, tblObj.schema, mut.row_identifier);
+          if (!match) continue;
+          const emailStr = String(match.row?.[eCol] ?? '').trim();
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailStr)) continue;
+          const lowerE = emailStr.toLowerCase();
+          if (!seenMutEmail.has(lowerE)) {
+            seenMutEmail.add(lowerE);
+            mutatedExternalRecords.push({
+              record_id: mut.row_identifier,
+              table_name: tblObj.tableName,
+              email: emailStr,
+              name:
+                match.row?.[tblObj?.columnRoles?.customerNameCol] ||
+                match.row?.Customer_Name ||
+                match.row?.buyer_name ||
+                match.row?.account_manager ||
+                undefined,
+            });
+          }
+        }
+        const missingMutated = mutatedExternalRecords.filter(
+          (mr) => !draftedEmailsLower.has(mr.email.toLowerCase())
+        );
+        if (mutatedExternalRecords.length <= 15 && missingMutated.length > 0) {
+          context.draftedEmails = mergedDrafts;
+          return {
+            ok: false,
+            tool_name: 'draft_emails',
+            error: 'INCOMPLETE_MUTATED_RECIPIENTS',
+            message: `You omitted emails for ${missingMutated.length} mutated record(s). Call draft_emails again with ONLY or ALL remaining missing_records (${missingMutated.map((m) => m.email).join(', ')}); previously drafted emails (${mergedDrafts.length}) are preserved.`,
+            missing_records: missingMutated,
+            already_drafted_emails: mergedDrafts.map((d) => d.recipient_email),
+          };
+        }
+      }
+
       // Enforce decoupled dual-outcome audience coverage when full-audience notification is requested
       const asksFullAudience =
-        /\b(?:all\s+(?:\d+\s+)?(?:customers?|buyers?|clients?|accounts?|orders?|affected|recipients?|patients?|physicians?)|every\s+(?:customer|buyer|client|account|order|affected|recipient|physician)|each\s+(?:customer|buyer|client|account|order|recipient)|whether\s+(?:fulfilled|approved|cleared|eligible)\s+or\s+(?:not|remain|unfulfilled|backordered|on\s+hold|deferred))\b/i.test(
+        /\b(?:all\s+(?:\d+\s+)?(?:customers?|buyers?|clients?|accounts?|orders?|affected|recipients?|patients?|physicians?|stockists?)|every\s+(?:single\s+|one\s+of\s+(?:the|those)\s+)?(?:customer|buyer|client|account|order|affected|recipient|physician|stockist)|each\s+(?:of\s+(?:the|those|these)\s+)?(?:customer|buyer|client|account|order|recipient|physician|contact|stockist)|both\s+(?:referring\s+)?(?:physicians?|buyers?|customers?|accounts?)|whether\s+(?:fulfilled|approved|cleared|eligible)\s+or\s+(?:not|remain|unfulfilled|backordered|on\s+hold|deferred))\b/i.test(
           String(context.prompt || '')
         );
       if (asksFullAudience && effectiveAudienceScope !== 'internal_stakeholders_only') {
@@ -1503,35 +1764,33 @@ async function executeToolCall(toolName, rawArgs, context) {
                 obsRow.row?.[tblObj?.columnRoles?.customerNameCol] ||
                 obsRow.row?.Customer_Name ||
                 obsRow.row?.buyer_name ||
+                obsRow.row?.account_manager ||
                 undefined,
             });
           }
         }
 
-        const draftedEmailsLower = new Set(
-          drafted.map((d) => String(d.recipient_email || '').trim().toLowerCase())
-        );
         const missingRecords = evaluatedExternalRecords.filter(
           (er) => !draftedEmailsLower.has(er.email.toLowerCase())
         );
-        if (evaluatedExternalRecords.length > drafted.length && missingRecords.length > 0 && evaluatedExternalRecords.length <= 15) {
-          context.draftedEmails = drafted;
+        if (evaluatedExternalRecords.length > mergedDrafts.length && missingRecords.length > 0 && evaluatedExternalRecords.length <= 15) {
+          context.draftedEmails = mergedDrafts;
           return {
             ok: false,
             tool_name: 'draft_emails',
             error: 'INCOMPLETE_DUAL_OUTCOME_AUDIENCE',
-            message: `Full-audience dual-outcome notification was requested, so you MUST include ALL ${evaluatedExternalRecords.length} evaluated external records (both fulfilled AND unfulfilled/backordered/held outcomes). Call draft_emails again with ALL ${evaluatedExternalRecords.length} recipients including these missing evaluated_unmutated_records.`,
+            message: `Full-audience dual-outcome notification was requested, so you MUST include ALL ${evaluatedExternalRecords.length} evaluated external records (both fulfilled AND unfulfilled/backordered/held outcomes). Call draft_emails again for these missing_records (previously drafted emails are preserved).`,
             missing_records: missingRecords,
-            already_drafted_emails: drafted.map((d) => d.recipient_email),
+            already_drafted_emails: mergedDrafts.map((d) => d.recipient_email),
           };
         }
       }
 
-      context.draftedEmails = drafted;
+      context.draftedEmails = mergedDrafts;
       return {
         ok: true,
         tool_name: 'draft_emails',
-        drafted_count: drafted.length,
+        drafted_count: mergedDrafts.length,
         blocked_count: blockedEmails.length,
         blocked: blockedEmails,
       };
@@ -1569,6 +1828,8 @@ module.exports = {
   executeToolCall,
   selectAudienceRecipientTables,
   extractSecondaryReserveRule,
+  evaluateRelativeNumericValue,
+  normalizeMutationUpdates,
   isInternalStakeholderTable,
   buildDocumentCitation,
   buildTableRowCitation,

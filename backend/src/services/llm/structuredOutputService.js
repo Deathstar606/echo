@@ -229,6 +229,7 @@ async function invokeStructuredLLM({
   jsonSchema = null,
   modelTier = 'fast',
   maxInputTokens = DEFAULT_MAX_INPUT_TOKENS,
+  priorityTokens = [],
   stage = null,
   thinkingBudget = null,
   timeoutMs = null,
@@ -262,7 +263,10 @@ async function invokeStructuredLLM({
           },
         ];
 
-  const budgeted = enforceTokenBudget(blocks, maxInputTokens);
+  const budgeted = enforceTokenBudget(blocks, {
+    maxTokens: maxInputTokens,
+    priorityTokens,
+  });
   const schemaHint = jsonSchema ? null : buildZodSchemaHint(zodSchema);
   const startedAt = Date.now();
   const isCustomProvider =
@@ -304,6 +308,9 @@ async function invokeStructuredLLM({
     attempt1Error = validation1.errorText;
     rawTextForRepair = validation1.rawText;
     issueListForRepair = validation1.issues;
+    console.warn(
+      `[StructuredOutput][RepairNeeded] stage=${stage || 'default'} model=${attempt1Result?.gatewayMeta?.candidateKey || 'override'} issues=${JSON.stringify(issueListForRepair)} snippet=${JSON.stringify(String(rawTextForRepair || '').slice(0, 180))}`
+    );
   } catch (err) {
     if (isGatewayTransportFailure(err)) {
       throw err;

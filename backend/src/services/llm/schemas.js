@@ -190,14 +190,53 @@ const ReActFinalPayloadSchema = z.object({
   citations: z.array(z.any()).nullable().optional().default([]),
 });
 
-const ReActStepSchema = z.object({
-  thought: z.string().min(1),
-  action: z.enum(['call_tool', 'final_answer', 'socratic_pause', 'preview_ready']),
-  tool_name: z.enum(TOOL_NAMES).nullable().optional(),
-  tool_args: z.any().nullable().optional(),
-  tool_calls: z.array(ReActToolCallEntrySchema).nullable().optional(),
-  final_payload: ReActFinalPayloadSchema.nullable().optional(),
-});
+const TOOL_NAME_SET = new Set(TOOL_NAMES);
+
+function normalizeReActStepPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const copy = { ...raw };
+
+  // Infer missing or tool-named action deterministically without risking destructive LLM repair
+  const rawAction = typeof copy.action === 'string' ? copy.action.trim() : '';
+  if (rawAction && TOOL_NAME_SET.has(rawAction)) {
+    if (!copy.tool_name && !(Array.isArray(copy.tool_calls) && copy.tool_calls.length > 0)) {
+      copy.tool_name = rawAction;
+    }
+    copy.action = rawAction === 'ask_socratic_clarification' ? 'socratic_pause' : 'call_tool';
+  } else if (!rawAction) {
+    if (
+      (Array.isArray(copy.tool_calls) && copy.tool_calls.length > 0) ||
+      (typeof copy.tool_name === 'string' && copy.tool_name.trim())
+    ) {
+      copy.action = 'call_tool';
+    } else if (copy.final_payload && typeof copy.final_payload === 'object') {
+      copy.action = 'final_answer';
+    }
+  }
+
+  if (
+    (typeof copy.thought !== 'string' || !copy.thought.trim()) &&
+    ['call_tool', 'socratic_pause', 'preview_ready', 'final_answer'].includes(copy.action)
+  ) {
+    copy.thought = copy.tool_name
+      ? `Calling tool ${copy.tool_name}`
+      : 'Executing reasoning step';
+  }
+
+  return copy;
+}
+
+const ReActStepSchema = z.preprocess(
+  normalizeReActStepPayload,
+  z.object({
+    thought: z.string().min(1),
+    action: z.enum(['call_tool', 'final_answer', 'socratic_pause', 'preview_ready']),
+    tool_name: z.enum(TOOL_NAMES).nullable().optional(),
+    tool_args: z.any().nullable().optional(),
+    tool_calls: z.array(ReActToolCallEntrySchema).nullable().optional(),
+    final_payload: ReActFinalPayloadSchema.nullable().optional(),
+  })
+);
 
 module.exports = {
   INTENT_LANES,

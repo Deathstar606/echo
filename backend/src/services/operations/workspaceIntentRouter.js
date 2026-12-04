@@ -805,6 +805,82 @@ function inferStrictAudienceScope(promptText = '', llmScope = 'none', requestsEm
   return llmScope && llmScope !== 'none' ? llmScope : 'primary_customers_only';
 }
 
+const PURE_SHORT_GREETING_RE =
+  /^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you|ok(?:ay)?|got\s+it|cool|great|sounds\s+good|bye|who\s+are\s+you|what\s+can\s+you\s+do)[!.?\s]*$/i;
+
+const SUBSTANTIVE_INQUIRY_RE =
+  /\b(?:which|what|who|when|where|why|how\s+many|how\s+much|does\s+that|what\s+about|check|status|rule|rules|policy|policies|buffer|reserve|limit|limits|stock|inventory|order|orders|backorder|backorders|account|accounts|invoice|invoices|transfer|transfers|bed|beds|unit|units|batch|batches|recall|recalled|shipment|shipments|preorder|preorders|refund|refunds|credit|overdue|bulletin|manifest|sop|available|availability|short|enough|qualify|grace|hold|clean|restock|affected|delayed|diverted|cancel)\b/i;
+
+/**
+ * Dynamic guard preventing weak fallback routers from misclassifying substantive
+ * workspace or customer follow-up questions as pure chitchat (CONVERSATIONAL).
+ */
+function isSubstantiveWorkspaceInquiry(
+  cleanPrompt,
+  tables = [],
+  documents = [],
+  memoryTurns = []
+) {
+  const text = String(cleanPrompt || '').trim();
+  if (!text) return false;
+
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length <= 6 && PURE_SHORT_GREETING_RE.test(text)) {
+    return false;
+  }
+
+  if (/\?\s*$/.test(text) || SUBSTANTIVE_INQUIRY_RE.test(text)) {
+    return true;
+  }
+
+  if (/\b[A-Z]{1,6}-\d{2,}\b|\b[A-Z]\d{2,}\b/.test(text)) {
+    return true;
+  }
+
+  const lowerText = text.toLowerCase();
+  const normText = lowerText.replace(/[_-]+/g, ' ');
+
+  for (const tbl of Array.isArray(tables) ? tables : []) {
+    const tName = String(tbl?.tableName || '').toLowerCase();
+    const dName = String(tbl?.displayName || '').toLowerCase();
+    for (const token of [...tName.split(/[^a-z0-9]+/), ...dName.split(/[^a-z0-9]+/)]) {
+      if (token.length >= 4 && normText.includes(token)) return true;
+    }
+    for (const colKey of Object.keys(tbl?.schema?.columns || {})) {
+      const colTok = String(colKey).toLowerCase().replace(/[_-]+/g, ' ').trim();
+      if (colTok.length >= 4 && normText.includes(colTok)) return true;
+    }
+  }
+
+  for (const doc of Array.isArray(documents) ? documents : []) {
+    const fname = String(doc?.filename || '')
+      .toLowerCase()
+      .replace(/\.[^.]+$/, '')
+      .replace(/[_-]+/g, ' ');
+    for (const tok of fname.split(/\s+/)) {
+      if (tok.length >= 4 && normText.includes(tok)) return true;
+    }
+  }
+
+  if (Array.isArray(memoryTurns) && memoryTurns.length > 0) {
+    if (
+      /\b(?:those|them|these|that\s+one|both|remaining|same|either|before\s+we\s+touch|above)\b/i.test(
+        text
+      )
+    ) {
+      return true;
+    }
+    for (const turn of memoryTurns) {
+      for (const key of Array.isArray(turn?.touched_row_keys) ? turn.touched_row_keys : []) {
+        const cleanKey = String(key || '').trim().toLowerCase();
+        if (cleanKey.length >= 3 && lowerText.includes(cleanKey)) return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 /**
  * Phase 2 Single-Call Intent Router & Embedded Query Expander.
  * Uses cache-ordered prompts (<=4500 tokens), Zod self-repair, and wires expanded_queries
@@ -949,6 +1025,36 @@ QUERY EXPANSION & SAFETY RULES:
   let requestsEmail = Boolean(parsed.requests_email);
   let targetAudienceScope = parsed.target_audience_scope || 'none';
 
+  if (
+    finalIntent === 'CONVERSATIONAL' &&
+    isSubstantiveWorkspaceInquiry(cleanPrompt, tables, documents, effectiveMemoryTurns)
+  ) {
+    finalIntent = 'CROSS_SOURCE_READ';
+    if (targetTables.length === 0) {
+      for (let i = effectiveMemoryTurns.length - 1; i >= 0 && targetTables.length < 2; i -= 1) {
+        for (const tName of effectiveMemoryTurns[i]?.touched_tables || []) {
+          pushTable(tName);
+        }
+      }
+      if (targetTables.length === 0) {
+        const lowerPrompt = cleanPrompt.toLowerCase().replace(/[_-]+/g, ' ');
+        for (const tbl of tables) {
+          const toks = String(tbl?.tableName || '')
+            .toLowerCase()
+            .split(/[^a-z0-9]+/)
+            .filter((t) => t.length >= 4);
+          if (toks.some((t) => lowerPrompt.includes(t))) {
+            pushTable(tbl.tableName);
+          }
+          if (targetTables.length >= 2) break;
+        }
+      }
+      if (!primaryTable && targetTables.length > 0) {
+        primaryTable = targetTables[0];
+      }
+    }
+  }
+
   if (normalizedRequestEntity === 'customer') {
     finalIntent = finalIntent === 'CONVERSATIONAL' ? 'CONVERSATIONAL' : 'CROSS_SOURCE_READ';
     requestsEmail = false;
@@ -1054,4 +1160,5 @@ module.exports = {
   classifyIntentAndExpandQueries,
   resolveExactWorkspaceTableName,
   inferStrictAudienceScope,
+  isSubstantiveWorkspaceInquiry,
 };

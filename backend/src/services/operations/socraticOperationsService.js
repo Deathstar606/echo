@@ -26,6 +26,7 @@ const {
   selectAudienceRecipientTables,
   extractSecondaryReserveRule,
 } = require('./toolRegistry');
+const { estimateTokens } = require('../llm/tokenBudgetService');
 const {
   WORKFLOW_STORE,
   DISPATCHED_EMAILS_BY_WORKFLOW,
@@ -1923,11 +1924,40 @@ async function compileResolutionPreview(workflow, optionId, optionMeta) {
       ? recipientDir.recipients.filter((rec) => recipientAllowedIds.has(rec.row_id))
       : recipientDir.recipients;
 
-  const docsPayload = (multiHopResult?.retrievedChunks || []).slice(0, 8).map((c) => ({
+  let docsPayload = (multiHopResult?.retrievedChunks || []).slice(0, 6).map((c) => ({
     filename: c.filename,
     page: c.page_number,
-    content: c.raw_text,
+    content: String(c.raw_text || '').slice(0, 650),
   }));
+
+  const modifiableColNameSet = new Set(
+    projectedTableContexts.flatMap((ctx) =>
+      (ctx.modifiableColumns || []).map((c) => String(c.name || c).toLowerCase())
+    )
+  );
+  const compactCompileRow = (row) => {
+    const out = {};
+    for (const [k, v] of Object.entries(row || {})) {
+      if (v === null || v === undefined || v === '') continue;
+      const lower = k.toLowerCase();
+      if (
+        !modifiableColNameSet.has(lower) &&
+        /^(?:description|notes?|comments?|summary|details|images?|product_url|image_url|url|full_text|raw_text|business_id|workspace_id|user_id|created_at|updated_at)$/i.test(
+          lower
+        )
+      ) {
+        continue;
+      }
+      if (typeof v === 'string' && v.length > 100) {
+        out[k] = `${v.slice(0, 97)}...`;
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+  let compileCandidateRows = candidateProjectedRows.map(compactCompileRow);
+  let activeRelevantRecipients = relevantRecipients;
 
   const fullAudienceRequested = requestsFullAudienceNotification(workflow?.prompt || '');
   const optionExcludesUnmutatedFromEmail =
@@ -1952,7 +1982,7 @@ ${JSON.stringify(
 MODIFIABLE_COLUMNS:
 ${JSON.stringify(primaryCtx.modifiableColumns)}`;
 
-  const compilePrompt = `You are a deterministic B2B Database Mutation & Notification Compiler.
+  const buildCompilePrompt = (docsArr, rowsArr, recipientsArr) => `You are a deterministic B2B Database Mutation & Notification Compiler.
 Compile the exact row updates and email notifications required to execute the SELECTED_SOCRATIC_OPTION for the USER_INSTRUCTION, strictly adhering to UPLOADED_DOCUMENTS, MODIFIABLE_COLUMNS, CANDIDATE_ROWS, and ALLOWED_RECIPIENTS.
 
 STRICT COMPILATION RULES:
@@ -1990,7 +2020,7 @@ ${tablesSectionText}
 
 RECIPIENT_MODE: ${recipientDir.mode}
 ALLOWED_RECIPIENTS:
-${JSON.stringify(relevantRecipients)}
+${JSON.stringify(recipientsArr)}
 
 SELECTED_SOCRATIC_OPTION:
 ${JSON.stringify({
@@ -2003,12 +2033,62 @@ USER_INSTRUCTION:
 ${workflow.prompt || ''}
 
 UPLOADED_DOCUMENTS:
-${JSON.stringify(docsPayload, null, 2)}
+${JSON.stringify(docsArr)}
 
 CANDIDATE_ROWS:
-${JSON.stringify(candidateProjectedRows)}`;
+${JSON.stringify(rowsArr)}`;
+
+  const estimateJsonTokens = (txt) => Math.ceil(String(txt || '').length / 3.0);
+  const COMPILE_TOKEN_CAP = 5200;
+  let compilePrompt = buildCompilePrompt(docsPayload, compileCandidateRows, activeRelevantRecipients);
+  if (estimateJsonTokens(compilePrompt) > COMPILE_TOKEN_CAP) {
+    docsPayload = docsPayload.slice(0, 4).map((d) => ({
+      ...d,
+      content: String(d.content || '').slice(0, 360),
+    }));
+    const recipientEmails = new Set(
+      (relevantRecipients || []).map((r) => String(r.email || '').trim().toLowerCase()).filter(Boolean)
+    );
+    const recipientRowIds = new Set(
+      (relevantRecipients || []).map((r) => String(r.row_id || '').trim()).filter(Boolean)
+    );
+    const promptUpper = String(workflow.prompt || '').toUpperCase();
+    const primaryLower = String(primaryTable.tableName || '').toLowerCase();
+    const scoreCompileRow = (row) => {
+      let score = row._had_conflict || affectedIdsSet.has(row._row_id) ? 10 : 0;
+      if (row._table_name && String(row._table_name).toLowerCase() !== primaryLower) score += 10;
+      if (row._row_id && recipientRowIds.has(String(row._row_id))) score += 12;
+      const vals = Object.values(row || {}).map((v) => String(v ?? '').trim());
+      for (const v of vals) {
+        if (!v) continue;
+        if (recipientEmails.has(v.toLowerCase())) score += 8;
+        if (v.length >= 3 && promptUpper.includes(v.toUpperCase())) score += 6;
+      }
+      return score;
+    };
+    const prioritized = [...compileCandidateRows].sort(
+      (a, b) => scoreCompileRow(b) - scoreCompileRow(a)
+    );
+    while (
+      estimateJsonTokens(buildCompilePrompt(docsPayload, prioritized, activeRelevantRecipients)) > COMPILE_TOKEN_CAP &&
+      prioritized.length > 6
+    ) {
+      prioritized.pop();
+    }
+    compileCandidateRows = prioritized;
+    const survivingRowIds = new Set(
+      compileCandidateRows.map((r) => String(r._row_id || '').trim()).filter(Boolean)
+    );
+    if (recipientDir.mode === 'row_level' && survivingRowIds.size > 0) {
+      activeRelevantRecipients = relevantRecipients.filter((rec) =>
+        survivingRowIds.has(String(rec.row_id || '').trim())
+      );
+    }
+    compilePrompt = buildCompilePrompt(docsPayload, compileCandidateRows, activeRelevantRecipients);
+  }
 
   let compiled;
+  let lastValidPartialCompilation = null;
   try {
     compiled = await generateStructuredJsonWithRetry(
       compilePrompt,
@@ -2286,10 +2366,10 @@ ${JSON.stringify(candidateProjectedRows)}`;
             );
           }
 
-          // Deterministic JS Post-Deduction Policy Reserve/Buffer Guard:
-          // Prevent LLM arithmetic hallucinations (e.g. deducting 25 -> 7 when reserve >= 10).
+          // Deterministic JS Post-Deduction Policy Reserve/Buffer Guard across ALL tables in workflow:
+          // Prevent LLM arithmetic hallucinations regardless of table ordering in projectedTableContexts.
           const bufferViolations = [];
-          for (const ctx of projectedTableContexts.slice(1)) {
+          for (const ctx of projectedTableContexts) {
             const reserveRule = extractSecondaryReserveRule(
               ctx,
               multiHopResult?.retrievedChunks || [],
@@ -2363,12 +2443,13 @@ ${JSON.stringify(candidateProjectedRows)}`;
           const mutatedRowIds = new Set(
             mutationsPreview.map((mutation) => String(mutation.row_identifier))
           );
-          const targetRecipients =
-            fullAudienceRequested && !optionExcludesUnmutatedFromEmail
-              ? relevantRecipients
-              : recipientDir.recipients.filter((recipient) =>
-                  mutatedRowIds.has(String(recipient.row_id))
-                );
+          const isFullAudienceMode =
+            fullAudienceRequested && !optionExcludesUnmutatedFromEmail;
+          const targetRecipients = isFullAudienceMode
+            ? activeRelevantRecipients
+            : recipientDir.recipients.filter((recipient) =>
+                mutatedRowIds.has(String(recipient.row_id))
+              );
           const includedEmails = new Set(
             emailsPreview.map((email) => email.recipient_email.toLowerCase())
           );
@@ -2383,6 +2464,9 @@ ${JSON.stringify(candidateProjectedRows)}`;
             return !includedEmails.has(emailLower) && (!rowIdLower || !includedRowIds.has(rowIdLower));
           });
           if (omittedRecipients.length > 0) {
+            if (isFullAudienceMode && emailsPreview.length > 0) {
+              lastValidPartialCompilation = { mutationsPreview, emailsPreview };
+            }
             throw new Error(
               `The requested notification preview omitted evaluated recipients (${fullAudienceRequested ? 'covering both mutated and evaluated_unmutated records' : 'associated with changed rows'}): ${omittedRecipients.map((r) => `${r.row_id || 'record'} <${r.email}>`).join(', ')}. Include individualized drafts for EVERY listed recipient explaining their specific outcome.`
             );
@@ -2400,8 +2484,15 @@ ${JSON.stringify(candidateProjectedRows)}`;
       }
     );
   } catch (err) {
-    if (err instanceof AppError) throw err;
-    throw new AppError(err?.message || 'Unable to compile policy-compliant preview.', 422);
+    if (
+      lastValidPartialCompilation &&
+      /omitted evaluated recipients/i.test(String(err?.message || ''))
+    ) {
+      compiled = lastValidPartialCompilation;
+    } else {
+      if (err instanceof AppError) throw err;
+      throw new AppError(err?.message || 'Unable to compile policy-compliant preview.', 422);
+    }
   }
 
   // Deterministic completeness guarantee: if full-audience notification was requested,

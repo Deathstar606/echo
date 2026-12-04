@@ -48,7 +48,10 @@ function truncateValue(val, maxChars = MAX_VALUE_CHARS) {
  * @param {boolean} [options.includeMutability=true]
  * @returns {object}
  */
-function serializeTableForPrompt(tableEntry, { includeMutability = true } = {}) {
+function serializeTableForPrompt(
+  tableEntry,
+  { includeMutability = true, compact = false } = {}
+) {
   const {
     tableName,
     displayName,
@@ -60,7 +63,7 @@ function serializeTableForPrompt(tableEntry, { includeMutability = true } = {}) 
     metadata?.primary_key_column || schema?.primaryKey || undefined;
   const emailCol = metadata?.email_column || undefined;
   const tableSummary = metadata?.table_summary
-    ? String(metadata.table_summary).slice(0, 200)
+    ? String(metadata.table_summary).slice(0, compact ? 90 : 200)
     : undefined;
 
   const profileByCol = new Map();
@@ -164,6 +167,16 @@ function serializeTableForPrompt(tableEntry, { includeMutability = true } = {}) 
         .map((k) => k.name);
     }
     columns.push(colObj);
+  }
+
+  if (compact) {
+    return {
+      table: tableName,
+      row_count: typeof rowCount === 'number' ? rowCount : undefined,
+      primary_key: primaryKey,
+      summary: tableSummary,
+      column_names: columns.map((c) => c.name),
+    };
   }
 
   return {

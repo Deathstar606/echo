@@ -97,16 +97,18 @@ function getTierWaterfall(tier = 'fast') {
     normalizedTier === 'reasoning'
       ? [
           buildGroqCandidate(env.groqReasoningModel, 3072, 22000),
-          buildGroqCandidate(env.groqReasoningBackupModel, 3072, 22000),
+          // Cap backup model output tokens <= 850 to fit Groq's 1000 OTPM free-tier bucket
+          buildGroqCandidate(env.groqReasoningBackupModel, 850, 18000),
           buildCloudflareCandidate(env.cloudflareReasoningModel, 4096, 25000),
           buildGeminiCandidate(3072, 25000),
         ]
       : [
           buildGroqCandidate(env.groqFastModel, 1536, 12000),
-          buildCloudflareCandidate(env.cloudflareFastModel, 1536, 18000),
-          // Cross-tier overflow so TPM bursts / deprecated slots never exhaust the fast tier.
-          buildGroqCandidate(env.groqReasoningBackupModel, 3072, 20000),
+          // Promote ultra-fast reasoning backup (separate TPM bucket, capped <= 850 OTPM) and Cloudflare reasoning
+          // ahead of lightweight Cloudflare fast models to avoid empty tool_calls on routing/ReAct.
+          buildGroqCandidate(env.groqReasoningBackupModel, 850, 16000),
           buildCloudflareCandidate(env.cloudflareReasoningModel, 4096, 25000),
+          buildCloudflareCandidate(env.cloudflareFastModel, 1536, 18000),
           buildGroqCandidate(env.groqReasoningModel, 3072, 20000),
           buildGeminiCandidate(1536, 18000),
         ];
@@ -189,11 +191,38 @@ async function executeCandidateCall(candidate, params) {
   });
 }
 
+function isDailyQuotaExhaustedError(err) {
+  const msg = String(err?.message || '');
+  return /daily free allocation|exceeded your current quota|plan and billing|10,000 neurons|tokens per day|requests per day/i.test(
+    msg
+  );
+}
+
+function parseRetryAfterFromMessage(msg = '') {
+  const s = String(msg || '');
+  const secMatch = s.match(/try again in\s+(\d+(?:\.\d+)?)\s*s\b/i);
+  if (secMatch) {
+    return Math.ceil(Number(secMatch[1]) * 1000);
+  }
+  const msMatch = s.match(/try again in\s+(\d+(?:\.\d+)?)\s*ms\b/i);
+  if (msMatch) {
+    return Math.ceil(Number(msMatch[1]));
+  }
+  return null;
+}
+
 function recordCandidateFailure(key, err) {
   const status = err?.upstreamStatus;
   const code = err?.code;
+  if (isDailyQuotaExhaustedError(err)) {
+    modelHealthRegistry.markAuthOrConfigFailure(key, status || 429, err?.message);
+    return;
+  }
   if (status === 429 || code === 'RATE_LIMITED') {
-    modelHealthRegistry.markRateLimited(key, err?.retryAfterMs);
+    const msgWaitMs = parseRetryAfterFromMessage(err?.message) || 0;
+    const headerWaitMs = Number(err?.retryAfterMs) || 0;
+    const waitMs = Math.max(msgWaitMs, headerWaitMs) || undefined;
+    modelHealthRegistry.markRateLimited(key, waitMs);
     return;
   }
   if (
@@ -256,24 +285,34 @@ async function invokeLLM({
     );
   }
 
+  const nowMs = Date.now();
   const available = waterfall.filter((c) => modelHealthRegistry.isAvailable(c.key));
   const coolingDown = waterfall.filter(
     (c) => !modelHealthRegistry.isAvailable(c.key)
+  );
+  // Skip long-cooled daily-exhausted providers whenever short-cooldown or healthy candidates exist
+  const shortCooling = coolingDown.filter(
+    (c) => modelHealthRegistry.getCooldownUntil(c.key) <= nowMs + 120000
   );
 
   let orderedCandidates;
   let skippedCooldownCount = coolingDown.length;
   if (available.length > 0) {
-    // Only try healthy candidates while any are healthy; fall back to earliest cooling-down
-    // candidate if all healthy candidates fail in this call.
-    const sortedCool = [...coolingDown].sort(
+    const sortedShortCool = [...shortCooling].sort(
       (a, b) =>
         modelHealthRegistry.getCooldownUntil(a.key) -
         modelHealthRegistry.getCooldownUntil(b.key)
     );
-    orderedCandidates = [...available, ...sortedCool];
+    orderedCandidates = [...available, ...sortedShortCool];
+  } else if (shortCooling.length > 0) {
+    orderedCandidates = [...shortCooling].sort(
+      (a, b) =>
+        modelHealthRegistry.getCooldownUntil(a.key) -
+        modelHealthRegistry.getCooldownUntil(b.key)
+    );
+    skippedCooldownCount = coolingDown.length - shortCooling.length;
   } else {
-    // Deadlock guard: every model is cooling down; order by earliest cooldown expiry.
+    // Deadlock guard: every model in the tier is long-cooled; order by earliest cooldown expiry.
     orderedCandidates = [...coolingDown].sort(
       (a, b) =>
         modelHealthRegistry.getCooldownUntil(a.key) -
@@ -283,96 +322,113 @@ async function invokeLLM({
   }
 
   const attemptedCandidates = [];
+  const transientTpmCandidates = [];
   let lastError = null;
+
+  const tryExecuteAndRecord = async (candidate, attemptIndex) => {
+    const callStart = Date.now();
+    const response = await executeCandidateCall(candidate, {
+      systemPrompt,
+      userPrompt,
+      expectJson,
+      jsonSchema,
+      temperature,
+      maxTokens,
+      timeoutMs,
+      thinkingBudget,
+      schemaHint,
+    });
+
+    const text = String(response?.text ?? '').trim();
+    if (!text) {
+      const emptyErr = new AppError(
+        `[${candidate.key}] Returned an empty response.`,
+        502
+      );
+      emptyErr.code = 'INVALID_JSON_OUTPUT';
+      emptyErr.provider = candidate.provider;
+      emptyErr.model = candidate.model;
+      emptyErr.retryable = true;
+      throw emptyErr;
+    }
+
+    if (expectJson && !isValidJsonText(text)) {
+      const jsonErr = new AppError(
+        `[${candidate.key}] Returned non-JSON output when expectJson=true.`,
+        502
+      );
+      jsonErr.code = 'INVALID_JSON_OUTPUT';
+      jsonErr.provider = candidate.provider;
+      jsonErr.model = candidate.model;
+      jsonErr.retryable = true;
+      throw jsonErr;
+    }
+
+    modelHealthRegistry.markSuccess(candidate.key);
+    attemptedCandidates.push({ key: candidate.key, status: 'ok' });
+
+    const durationMs = Date.now() - callStart;
+    const usage = {
+      inputTokens: Number(response?.usage?.inputTokens) || 0,
+      outputTokens: Number(response?.usage?.outputTokens) || 0,
+      cachedTokens: Number(response?.usage?.cachedTokens) || 0,
+    };
+    const primaryKey = waterfall[0]?.key || candidate.key;
+    const fallbackUsed =
+      candidate.key !== primaryKey ||
+      attemptIndex > 0 ||
+      (available.length > 0 && skippedCooldownCount > 0 && attemptIndex === 0 && candidate.key !== primaryKey);
+
+    console.info(
+      `[LLMGateway] op=${operationName} tier=${normalizedTier} provider=${candidate.provider} model=${candidate.model} fallback=${fallbackUsed} in=${usage.inputTokens} cached=${usage.cachedTokens} out=${usage.outputTokens} ms=${durationMs}`
+    );
+
+    recordDiagnostic({
+      operationName,
+      tier: normalizedTier,
+      provider: candidate.provider,
+      model: candidate.model,
+      fallbackUsed,
+      attemptedCandidates: attemptedCandidates.map((a) => `${a.key}:${a.status}`),
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cachedTokens: usage.cachedTokens,
+      durationMs,
+      status: 'ok',
+    });
+
+    return {
+      text,
+      provider: candidate.provider,
+      model: candidate.model,
+      candidateKey: candidate.key,
+      tier: normalizedTier,
+      fallbackUsed,
+      attemptedCandidates,
+      usage,
+      durationMs,
+    };
+  };
 
   for (let i = 0; i < orderedCandidates.length; i += 1) {
     const candidate = orderedCandidates[i];
-    const callStart = Date.now();
     try {
-      const response = await executeCandidateCall(candidate, {
-        systemPrompt,
-        userPrompt,
-        expectJson,
-        jsonSchema,
-        temperature,
-        maxTokens,
-        timeoutMs,
-        thinkingBudget,
-        schemaHint,
-      });
-
-      const text = String(response?.text ?? '').trim();
-      if (!text) {
-        const emptyErr = new AppError(
-          `[${candidate.key}] Returned an empty response.`,
-          502
-        );
-        emptyErr.code = 'INVALID_JSON_OUTPUT';
-        emptyErr.provider = candidate.provider;
-        emptyErr.model = candidate.model;
-        emptyErr.retryable = true;
-        throw emptyErr;
-      }
-
-      if (expectJson && !isValidJsonText(text)) {
-        const jsonErr = new AppError(
-          `[${candidate.key}] Returned non-JSON output when expectJson=true.`,
-          502
-        );
-        jsonErr.code = 'INVALID_JSON_OUTPUT';
-        jsonErr.provider = candidate.provider;
-        jsonErr.model = candidate.model;
-        jsonErr.retryable = true;
-        throw jsonErr;
-      }
-
-      modelHealthRegistry.markSuccess(candidate.key);
-      attemptedCandidates.push({ key: candidate.key, status: 'ok' });
-
-      const durationMs = Date.now() - callStart;
-      const usage = {
-        inputTokens: Number(response?.usage?.inputTokens) || 0,
-        outputTokens: Number(response?.usage?.outputTokens) || 0,
-        cachedTokens: Number(response?.usage?.cachedTokens) || 0,
-      };
-      const primaryKey = waterfall[0]?.key || candidate.key;
-      const fallbackUsed =
-        candidate.key !== primaryKey ||
-        i > 0 ||
-        (available.length > 0 && skippedCooldownCount > 0 && i === 0 && candidate.key !== primaryKey);
-
-      console.info(
-        `[LLMGateway] op=${operationName} tier=${normalizedTier} provider=${candidate.provider} model=${candidate.model} fallback=${fallbackUsed} in=${usage.inputTokens} cached=${usage.cachedTokens} out=${usage.outputTokens} ms=${durationMs}`
-      );
-
-      recordDiagnostic({
-        operationName,
-        tier: normalizedTier,
-        provider: candidate.provider,
-        model: candidate.model,
-        fallbackUsed,
-        attemptedCandidates: attemptedCandidates.map((a) => `${a.key}:${a.status}`),
-        inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens,
-        cachedTokens: usage.cachedTokens,
-        durationMs,
-        status: 'ok',
-      });
-
-      return {
-        text,
-        provider: candidate.provider,
-        model: candidate.model,
-        candidateKey: candidate.key,
-        tier: normalizedTier,
-        fallbackUsed,
-        attemptedCandidates,
-        usage,
-        durationMs,
-      };
+      return await tryExecuteAndRecord(candidate, i);
     } catch (err) {
       lastError = err;
       recordCandidateFailure(candidate.key, err);
+      if (
+        !adapterOverrides &&
+        !isDailyQuotaExhaustedError(err) &&
+        (err?.upstreamStatus === 429 || err?.code === 'RATE_LIMITED')
+      ) {
+        const msgWaitMs = parseRetryAfterFromMessage(err?.message) || 0;
+        const headerWaitMs = Number(err?.retryAfterMs) || 0;
+        const waitMs = Math.max(msgWaitMs, headerWaitMs) || 8000;
+        if (Number.isFinite(waitMs) && waitMs <= 42000) {
+          transientTpmCandidates.push({ candidate, waitMs, index: i });
+        }
+      }
       const reason = String(err?.code || err?.upstreamStatus || err?.message || 'error');
       attemptedCandidates.push({
         key: candidate.key,
@@ -382,8 +438,60 @@ async function invokeLLM({
 
       const nextCandidate = orderedCandidates[i + 1];
       console.warn(
-        `[LLMGateway][Failover] op=${operationName} tier=${normalizedTier} failed=${candidate.key} reason=${reason} next=${nextCandidate ? nextCandidate.key : 'none'}`
+        `[LLMGateway][Failover] op=${operationName} tier=${normalizedTier} failed=${candidate.key} reason=${reason} detail=${JSON.stringify(String(err?.message || '').slice(0, 140))} next=${nextCandidate ? nextCandidate.key : 'none'}`
       );
+    }
+  }
+
+  // Up to 2 bounded live TPM-backoff retries when daily-quota providers are exhausted
+  // and Groq's header waitMs was shorter than the subsequent body reset wait (e.g., 40.7s ITPM).
+  if (!adapterOverrides && transientTpmCandidates.length > 0) {
+    transientTpmCandidates.sort((a, b) => a.waitMs - b.waitMs);
+    let candidateEntry = transientTpmCandidates[0];
+    for (let retryHop = 1; retryHop <= 2; retryHop += 1) {
+      const sleepMs = Math.min(45000, Math.max(3000, candidateEntry.waitMs + 1000));
+      console.warn(
+        `[LLMGateway][TPM-Backoff#${retryHop}] op=${operationName} waiting ${sleepMs}ms before retrying ${candidateEntry.candidate.key}`
+      );
+      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+      try {
+        return await tryExecuteAndRecord(candidateEntry.candidate, orderedCandidates.length + retryHop - 1);
+      } catch (retryErr) {
+        lastError = retryErr;
+        recordCandidateFailure(candidateEntry.candidate.key, retryErr);
+        attemptedCandidates.push({
+          key: `${candidateEntry.candidate.key}:retry${retryHop}`,
+          status: 'failed',
+          reason: String(retryErr?.message || 'retry failed').slice(0, 180),
+        });
+        const nextWaitMs =
+          Math.max(
+            parseRetryAfterFromMessage(retryErr?.message) || 0,
+            Number(retryErr?.retryAfterMs) || 0
+          ) || 0;
+        if (retryHop < 2) {
+          const altEntry = transientTpmCandidates.find(
+            (t) => t.candidate.key !== candidateEntry.candidate.key
+          );
+          if (
+            !isDailyQuotaExhaustedError(retryErr) &&
+            (retryErr?.upstreamStatus === 429 || retryErr?.code === 'RATE_LIMITED') &&
+            nextWaitMs > 0 &&
+            nextWaitMs <= 45000
+          ) {
+            candidateEntry =
+              altEntry && altEntry.waitMs < nextWaitMs
+                ? altEntry
+                : { candidate: candidateEntry.candidate, waitMs: nextWaitMs };
+            continue;
+          }
+          if (altEntry) {
+            candidateEntry = altEntry;
+            continue;
+          }
+        }
+        break;
+      }
     }
   }
 
@@ -419,4 +527,5 @@ module.exports = {
   getRecentLLMDiagnostics,
   clearRecentLLMDiagnostics,
   setAdapterOverrides,
+  parseRetryAfterFromMessage,
 };

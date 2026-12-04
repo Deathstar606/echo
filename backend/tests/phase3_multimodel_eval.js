@@ -93,7 +93,9 @@ async function restoreVelouraSnapshot(snapshot, workflowIds = [], sessionIds = [
   }
 
   for (const wfId of workflowIds) {
-    await query(`DELETE FROM workspace_operations_workflows WHERE id = $1;`, [wfId]).catch(() => {});
+    if (wfId) {
+      await query(`DELETE FROM socratic_workflows WHERE workflow_id = $1;`, [wfId]).catch(() => {});
+    }
   }
   for (const s of sessionIds) {
     await clearSessionMemory(s.wsId, s.sessId).catch(() => {});
@@ -135,9 +137,10 @@ async function runEval1ConfigHydration() {
   const reasoningWaterfall = getTierWaterfall('reasoning');
   assert.ok(fastWaterfall.length >= 3, `Expected >= 3 fast candidates, got ${fastWaterfall.length}`);
   assert.equal(fastWaterfall[0].provider, 'groq');
-  assert.equal(fastWaterfall[1].provider, 'cloudflare');
+  assert.equal(fastWaterfall[1].provider, 'groq');
   assert.equal(fastWaterfall[fastWaterfall.length - 1].provider, 'gemini');
   const fastKeys = fastWaterfall.map((c) => `${c.provider}:${c.model}`);
+  assert.ok(fastKeys.includes(`cloudflare:${env.cloudflareFastModel}`), 'fast tier missing cloudflare fast model');
   assert.ok(fastKeys.includes(`groq:${env.groqReasoningBackupModel}`), 'fast tier missing groq backup overflow');
   assert.ok(fastKeys.includes(`cloudflare:${env.cloudflareReasoningModel}`), 'fast tier missing cloudflare reasoning overflow');
   assert.equal(
@@ -381,7 +384,7 @@ async function runEval3FailoverDrills() {
     const secondCallModels = callCountsA.slice(callCountBeforeA2);
     assert.deepEqual(
       secondCallModels,
-      [`cloudflare:${env.cloudflareFastModel}`],
+      [`cloudflare:${env.cloudflareReasoningModel}`],
       'Expected cooled Groq model to be skipped on 2nd request'
     );
 

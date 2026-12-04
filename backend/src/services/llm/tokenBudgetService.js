@@ -23,7 +23,7 @@ const KEY_OR_CORE_FIELD_PATTERN =
 function estimateTokens(text) {
   const clean = String(text || '');
   if (!clean.trim()) return 0;
-  return Math.ceil(clean.length / 3.5);
+  return Math.ceil(clean.length / 3.2);
 }
 
 function renderBlockText(block) {
@@ -59,7 +59,11 @@ function compactSqlRowObject(row, maxProseLen = 48, stripProseCols = false) {
   const compacted = {};
   for (const [k, v] of Object.entries(row)) {
     if (v === null || v === undefined) continue;
-    if (stripProseCols && PROSE_FIELD_PATTERN.test(k) && !KEY_OR_CORE_FIELD_PATTERN.test(k)) {
+    if (
+      stripProseCols &&
+      k !== '_row_id' &&
+      !KEY_OR_CORE_FIELD_PATTERN.test(k)
+    ) {
       continue;
     }
     if (typeof v === 'string') {
@@ -86,19 +90,86 @@ function compactSqlRowObject(row, maxProseLen = 48, stripProseCols = false) {
   return compacted;
 }
 
-function compactSqlObservationItem(item, maxRowsPerTable = null, stripSecondary = false) {
+function normalizePriorityTokens(priorityTokens = []) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(priorityTokens) ? priorityTokens : []) {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (clean.length < 3 || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function scoreRowRelevance(row, normTokens = []) {
+  if (!row || typeof row !== 'object' || normTokens.length === 0) return 0;
+  const text = JSON.stringify(row).toLowerCase();
+  let score = 0;
+  for (const tok of normTokens) {
+    if (text.includes(tok)) {
+      score += /[0-9]/.test(tok) ? 4 : 2;
+    }
+  }
+  return score;
+}
+
+function prioritizeAndSliceRows(rows = [], cap = null, normTokens = []) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const ordered =
+    normTokens.length > 0
+      ? [...rows]
+          .map((row, idx) => ({ row, idx, score: scoreRowRelevance(row, normTokens) }))
+          .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
+          .map((x) => x.row)
+      : rows;
+  if (Number.isInteger(cap) && cap > 0 && ordered.length > cap) {
+    return ordered.slice(0, cap);
+  }
+  return ordered;
+}
+
+function countTablesInObservation(item) {
+  if (!item || typeof item !== 'object') return 1;
+  if (Array.isArray(item.results)) {
+    return item.results.reduce((acc, r) => acc + countTablesInObservation(r), 0) || 1;
+  }
+  const qCount = Array.isArray(item.query_results) ? item.query_results.length : 0;
+  const lCount = Array.isArray(item.lookup_results) ? item.lookup_results.length : 0;
+  return Math.max(1, qCount + lCount);
+}
+
+function compactSqlObservationItem(
+  item,
+  maxRowsPerTable = null,
+  stripSecondary = false,
+  priorityTokens = []
+) {
+  const normTokens = normalizePriorityTokens(priorityTokens);
   if (!item || typeof item !== 'object') return item;
   if (Array.isArray(item)) {
     const sliced =
       Number.isInteger(maxRowsPerTable) && maxRowsPerTable > 0
         ? item.slice(0, maxRowsPerTable)
         : item;
-    return sliced.map((el) => compactSqlObservationItem(el, maxRowsPerTable, stripSecondary));
+    return sliced.map((el) =>
+      compactSqlObservationItem(el, maxRowsPerTable, stripSecondary, normTokens)
+    );
   }
   const copy = { ...item };
   if (Array.isArray(copy.results)) {
+    const totalTables = Math.max(
+      1,
+      copy.results.reduce((acc, r) => acc + (r?.tool_name === 'query_tables_with_lookup' ? countTablesInObservation(r) : 0), 0)
+    );
+    const fairCap =
+      Number.isInteger(maxRowsPerTable) && maxRowsPerTable > 0
+        ? totalTables > 1
+          ? Math.max(3, Math.floor(maxRowsPerTable / totalTables))
+          : maxRowsPerTable
+        : null;
     copy.results = copy.results.map((r) =>
-      compactSqlObservationItem(r, maxRowsPerTable, stripSecondary)
+      compactSqlObservationItem(r, fairCap, stripSecondary, normTokens)
     );
   }
   if (Array.isArray(copy.chunks)) {
@@ -114,10 +185,7 @@ function compactSqlObservationItem(item, maxRowsPerTable = null, stripSecondary 
     }));
   }
   if (Array.isArray(copy.rows)) {
-    const rowsToUse =
-      Number.isInteger(maxRowsPerTable) && maxRowsPerTable > 0
-        ? copy.rows.slice(0, maxRowsPerTable)
-        : copy.rows;
+    const rowsToUse = prioritizeAndSliceRows(copy.rows, maxRowsPerTable, normTokens);
     copy.rows = rowsToUse.map((r) => compactSqlRowObject(r, 40, stripSecondary));
     if (rowsToUse.length < item.rows.length) {
       copy.truncated_rows = item.rows.length - rowsToUse.length;
@@ -127,30 +195,32 @@ function compactSqlObservationItem(item, maxRowsPerTable = null, stripSecondary 
     if (stripSecondary) {
       delete copy.highlighted_rows;
     } else {
-      const hlToUse =
-        Number.isInteger(maxRowsPerTable) && maxRowsPerTable > 0
-          ? copy.highlighted_rows.slice(0, maxRowsPerTable)
-          : copy.highlighted_rows;
+      const hlToUse = prioritizeAndSliceRows(copy.highlighted_rows, maxRowsPerTable, normTokens);
       copy.highlighted_rows = hlToUse.map((r) => compactSqlRowObject(r, 40, stripSecondary));
     }
   }
   if (Array.isArray(copy.query_results)) {
+    const perQueryCap =
+      Number.isInteger(maxRowsPerTable) && maxRowsPerTable > 0 && (copy.query_results.length + (copy.lookup_results?.length || 0)) > 1
+        ? Math.max(3, Math.floor(maxRowsPerTable / (copy.query_results.length + (copy.lookup_results?.length || 0))))
+        : maxRowsPerTable;
     copy.query_results = copy.query_results.map((qr) =>
-      compactSqlObservationItem(qr, maxRowsPerTable, stripSecondary)
+      compactSqlObservationItem(qr, perQueryCap, stripSecondary, normTokens)
     );
   }
   if (Array.isArray(copy.lookup_results)) {
+    const perLookupCap =
+      Number.isInteger(maxRowsPerTable) && maxRowsPerTable > 0 && ((copy.query_results?.length || 0) + copy.lookup_results.length) > 1
+        ? Math.max(3, Math.floor(maxRowsPerTable / ((copy.query_results?.length || 0) + copy.lookup_results.length)))
+        : maxRowsPerTable;
     copy.lookup_results = copy.lookup_results.map((lr) =>
-      compactSqlObservationItem(lr, maxRowsPerTable, stripSecondary)
+      compactSqlObservationItem(lr, perLookupCap, stripSecondary, normTokens)
     );
   }
   if (copy.cross_table_evaluation && typeof copy.cross_table_evaluation === 'object') {
     const evalCopy = { ...copy.cross_table_evaluation };
     if (Array.isArray(evalCopy.pairs)) {
-      const pairsToUse =
-        Number.isInteger(maxRowsPerTable) && maxRowsPerTable > 0
-          ? evalCopy.pairs.slice(0, maxRowsPerTable)
-          : evalCopy.pairs;
+      const pairsToUse = prioritizeAndSliceRows(evalCopy.pairs, maxRowsPerTable, normTokens);
       evalCopy.pairs = pairsToUse.map((p) => ({
         ...p,
         anchor_row: compactSqlRowObject(p.anchor_row, 32, stripSecondary),
@@ -169,13 +239,19 @@ function compactSqlObservationItem(item, maxRowsPerTable = null, stripSecondary 
  * deterministically trims oversized prompt blocks in strict reverse priority order:
  * 1. Drop lowest-ranked RRF document chunks first (keeping >= 2 top chunks).
  * 2. Drop oldest turns from 5-turn memory first (keeping >= 1 latest turn).
- * 3. Compact excess SQL/Tool result row fields (preserving PKs, numerics, statuses, emails).
+ * 3. Drop stale error-only observations, then compact SQL rows fairly per table preserving priority tokens.
  * NEVER truncates system prompts, tool definitions, table_metadata keys, or the current user prompt.
  *
  * @param {Array<object>} promptBlocks
- * @param {number} [maxInputTokens=4500]
+ * @param {number | object} [maxInputTokensOrOptions=4500]
  */
-function enforceTokenBudget(promptBlocks, maxInputTokens = DEFAULT_MAX_INPUT_TOKENS) {
+function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_INPUT_TOKENS) {
+  const opts =
+    maxInputTokensOrOptions && typeof maxInputTokensOrOptions === 'object'
+      ? maxInputTokensOrOptions
+      : { maxTokens: maxInputTokensOrOptions };
+  const maxInputTokens = opts.maxTokens;
+  const priorityTokens = normalizePriorityTokens(opts.priorityTokens || []);
   const limit =
     Number.isFinite(Number(maxInputTokens)) && Number(maxInputTokens) > 0
       ? Number(maxInputTokens)
@@ -240,34 +316,13 @@ function enforceTokenBudget(promptBlocks, maxInputTokens = DEFAULT_MAX_INPUT_TOK
     }
   }
 
-  // Stage 3: Compact excess SQL/tool result rows while keeping PKs, numerics, statuses, emails
+  // Stage 3: Drop stale error-only observations FIRST, then fairly compact SQL rows per table
   if (measured.estimatedTokens > limit) {
     const sqlBlock = workingBlocks.find((b) => b.kind === 'sql_rows' && !b.protected);
     if (sqlBlock) {
       if (Array.isArray(sqlBlock.items) && sqlBlock.items.length > 0) {
-        sqlBlock.items = sqlBlock.items.map((item) => compactSqlObservationItem(item, null, false));
-        trimmed = true;
-        trimLog.push('Compacted SQL row prose columns');
-        measured = measureBlocks(workingBlocks);
-
-        const caps = [
-          { cap: 12, strip: false },
-          { cap: 6, strip: true },
-          { cap: 3, strip: true },
-          { cap: 1, strip: true },
-        ];
-        for (const { cap, strip } of caps) {
-          if (measured.estimatedTokens <= limit) break;
-          sqlBlock.items = sqlBlock.items.map((item) =>
-            compactSqlObservationItem(item, cap, strip)
-          );
-          trimmed = true;
-          trimLog.push(`Capped SQL row arrays to ${cap} rows while preserving PKs/numerics/emails`);
-          measured = measureBlocks(workingBlocks);
-        }
-
+        // 3a. Prune earlier error-only steps BEFORE capping any live SQL rows!
         while (measured.estimatedTokens > limit && sqlBlock.items.length > 1) {
-          // Drop earlier error-only steps (NEVER drop the most recent step items[items.length - 1] which has fresh tool feedback!)
           const earlierItems = sqlBlock.items.slice(0, -1);
           const errorOnlyIdx = earlierItems.findIndex((it) => {
             const results = Array.isArray(it?.results) ? it.results : [];
@@ -281,29 +336,95 @@ function enforceTokenBudget(promptBlocks, maxInputTokens = DEFAULT_MAX_INPUT_TOK
             );
             return !hasSqlData;
           });
-          if (errorOnlyIdx !== -1) {
-            sqlBlock.items.splice(errorOnlyIdx, 1);
-            trimLog.push('Dropped earlier error-only observation while keeping live SQL rows and latest tool feedback');
-          } else {
-            // Compact earliest step even further before dropping it
-            sqlBlock.items.shift();
-            trimLog.push('Dropped oldest observation entry from sql_rows');
-          }
+          if (errorOnlyIdx === -1) break;
+          sqlBlock.items.splice(errorOnlyIdx, 1);
           trimmed = true;
+          trimLog.push('Dropped earlier error-only observation before trimming live SQL rows');
           measured = measureBlocks(workingBlocks);
         }
 
-        if (measured.estimatedTokens > limit && sqlBlock.items.length === 1) {
-          const renderedSql = renderBlockText(sqlBlock);
-          const otherTokens = measured.estimatedTokens - estimateTokens(renderedSql);
-          const availableSqlChars = Math.max(350, Math.floor((limit - otherTokens) * 3.2));
-          if (renderedSql.length > availableSqlChars) {
-            sqlBlock.items = undefined;
-            sqlBlock.render = undefined;
-            sqlBlock.content = `${renderedSql.slice(0, availableSqlChars)}...[sql_compacted]`;
+        if (measured.estimatedTokens > limit) {
+          sqlBlock.items = sqlBlock.items.map((item) =>
+            compactSqlObservationItem(item, null, false, priorityTokens)
+          );
+          trimmed = true;
+          trimLog.push('Compacted SQL row prose columns');
+          measured = measureBlocks(workingBlocks);
+
+          const compactRrfBeforeRowTrim = () => {
+            const chunkBlock = workingBlocks.find((b) => b.kind === 'rrf_chunks' && !b.protected);
+            if (chunkBlock && Array.isArray(chunkBlock.items) && chunkBlock.items.length > 0) {
+              chunkBlock.items = chunkBlock.items.map((c) => {
+                const next = { ...c };
+                if (typeof next.raw_text === 'string') {
+                  next.raw_text = next.raw_text.slice(0, 180);
+                } else if (typeof next.text === 'string') {
+                  next.text = next.text.slice(0, 180);
+                }
+                return next;
+              });
+              trimmed = true;
+              trimLog.push('Applied tight 180-char excerpt cap on top RRF chunks');
+              measured = measureBlocks(workingBlocks);
+            }
+          };
+
+          const caps = [
+            { cap: null, strip: true, shrinkChunksFirst: false },
+            { cap: null, strip: true, shrinkChunksFirst: true },
+            { cap: 24, strip: true, shrinkChunksFirst: false },
+            { cap: 16, strip: true, shrinkChunksFirst: false },
+            { cap: 10, strip: true, shrinkChunksFirst: false },
+            { cap: 6, strip: true, shrinkChunksFirst: false },
+            { cap: 4, strip: true, shrinkChunksFirst: false },
+          ];
+          let chunksShrunk = false;
+          for (const { cap, strip, shrinkChunksFirst } of caps) {
+            if (measured.estimatedTokens <= limit) break;
+            if (shrinkChunksFirst && !chunksShrunk) {
+              compactRrfBeforeRowTrim();
+              chunksShrunk = true;
+              if (measured.estimatedTokens <= limit) break;
+            }
+            if (cap !== null || !chunksShrunk) {
+              sqlBlock.items = sqlBlock.items.map((item) =>
+                compactSqlObservationItem(item, cap, strip, priorityTokens)
+              );
+              trimmed = true;
+              trimLog.push(`Capped SQL rows fairly (budget=${cap ?? 'unbounded'}) keeping priority matches`);
+              measured = measureBlocks(workingBlocks);
+            }
+          }
+
+          while (measured.estimatedTokens > limit && sqlBlock.items.length > 1) {
+            sqlBlock.items.shift();
+            trimLog.push('Dropped oldest observation entry from sql_rows');
             trimmed = true;
-            trimLog.push('Applied final hard cap on oversized sql_rows observation to enforce <= maxInputTokens');
             measured = measureBlocks(workingBlocks);
+          }
+
+          if (measured.estimatedTokens > limit && sqlBlock.items.length === 1) {
+            // Preserve a valid per-table JSON summary (<= 3 priority rows per table) instead of mid-JSON string slicing
+            sqlBlock.items = sqlBlock.items.map((item) =>
+              compactSqlObservationItem(item, 3, true, priorityTokens)
+            );
+            trimmed = true;
+            trimLog.push('Applied compact multi-table <=3 row summary per table');
+            measured = measureBlocks(workingBlocks);
+
+            if (measured.estimatedTokens > limit) {
+              const renderedSql = renderBlockText(sqlBlock);
+              const otherTokens = measured.estimatedTokens - estimateTokens(renderedSql);
+              const availableSqlChars = Math.max(400, Math.floor((limit - otherTokens) * 3.2));
+              if (renderedSql.length > availableSqlChars) {
+                sqlBlock.items = undefined;
+                sqlBlock.render = undefined;
+                sqlBlock.content = `${renderedSql.slice(0, availableSqlChars)}...[sql_compacted]`;
+                trimmed = true;
+                trimLog.push('Applied final hard cap on oversized sql_rows observation to enforce <= maxInputTokens');
+                measured = measureBlocks(workingBlocks);
+              }
+            }
           }
         }
       } else if (typeof sqlBlock.content === 'string' && sqlBlock.content.length > 600) {
@@ -311,8 +432,8 @@ function enforceTokenBudget(promptBlocks, maxInputTokens = DEFAULT_MAX_INPUT_TOK
           const parsed = JSON.parse(sqlBlock.content);
           sqlBlock.content = JSON.stringify(
             Array.isArray(parsed)
-              ? parsed.map((item) => compactSqlObservationItem(item, 10))
-              : compactSqlObservationItem(parsed, 10)
+              ? parsed.map((item) => compactSqlObservationItem(item, 10, false, priorityTokens))
+              : compactSqlObservationItem(parsed, 10, false, priorityTokens)
           );
           trimmed = true;
           trimLog.push('Compacted serialized sql_rows JSON');

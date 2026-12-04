@@ -156,8 +156,8 @@ ${schemaHint}`;
     const stepGuidance = mutationsStagedCount > 0
       ? `1. STAGE 1 MUTATIONS ARE ALREADY VALIDATED & STAGED (${mutationsStagedCount} row mutation(s) ok=true) — DO NOT re-call query_tables_with_lookup or propose_table_mutations! Only call draft_emails now covering ALL evaluated recipients (including any missing_records shown in Step ${step - 1} above).`
       : !hasObservedRows
-        ? '1. Step 1: Call query_tables_with_lookup with dependent_lookups across BOTH anchor AND secondary tables first so you have live stock/unit numbers, real recipient emails, and exact _row_id values for EVERY table you plan to mutate.'
-        : '1. Live table rows are ALREADY in TOOL & POSTGRESQL OBSERVATIONS above — DO NOT call query_tables_with_lookup again unless a needed table is missing!';
+        ? '1. Step 1: Policy snippets are ALREADY in HYBRID RRF DOCUMENT CHUNKS above — do NOT waste a step on search_docs unless critical policy text is missing. Call query_tables_with_lookup ONCE with ALL affected tables inside `table_queries` (or `dependent_lookups`) so you immediately obtain live stock/unit numbers, recipient emails, and exact _row_id values for EVERY affected table in one shot. Use ONLY exact column names from WORKSPACE TABLE METADATA; when COMPACT 5-TURN MEMORY lists specific prior Keys referenced by the user, ALWAYS pass an explicit `in` / `equals` filter on the anchor table for those exact IDs so only target rows return.'
+        : '1. Live table rows are ALREADY in TOOL & POSTGRESQL OBSERVATIONS above — DO NOT call query_tables_with_lookup on previously observed tables; immediately call propose_table_mutations + draft_emails together in ONE step now!';
     return `REACT STEP ${step}/${maxSteps} (AGENTIC OPERATION MODE; CURRENT_DATE UTC: ${currentDateIso}):
 Audience Scope Required by Router: "${routerResult?.target_audience_scope || 'none'}"
 Expanded Search Hints: ${JSON.stringify(routerResult?.expanded_queries || [])}
@@ -288,6 +288,73 @@ function buildFinalReadResult({
   };
 }
 
+function isRawInternalThought(text = '') {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  return /^(?:identify\b|the user (?:asks|requests|wants|is asking)\b|i need to\b|let me\b|first,\s*i\s*(?:will|should)\b|step\s*\d|we need to\b|looking at the (?:user|prompt)\b)/i.test(
+    s
+  );
+}
+
+function buildGroundedFallbackAnswer(observedRows = [], observedChunks = [], requestEntity = 'user') {
+  if (requestEntity === 'customer') {
+    if (observedRows.length > 0) {
+      const parts = [];
+      for (const item of observedRows.slice(0, 3)) {
+        const row = item?.row || {};
+        const statusKey = Object.keys(row).find((k) => /status/i.test(k));
+        const qtyKey = Object.keys(row).find((k) => /stock|available|qty|quantity|balance/i.test(k));
+        const bits = [item.row_identifier];
+        if (statusKey && row[statusKey] !== undefined) bits.push(`status: ${row[statusKey]}`);
+        if (qtyKey && row[qtyKey] !== undefined) bits.push(`quantity: ${row[qtyKey]}`);
+        parts.push(bits.join(' — '));
+      }
+      if (parts.length > 0) {
+        return `Based on your account records on file (${parts.join('; ')}), please let us know if you need any changes or additional details.`;
+      }
+    }
+    if (observedChunks.length > 0) {
+      const topDoc = observedChunks[0];
+      return `Per ${topDoc.filename || 'our policy'} (${String(topDoc.raw_text || '').slice(0, 220).replace(/\s+/g, ' ').trim()}...), please let us know how you would like to proceed.`;
+    }
+  }
+  if (observedRows.length > 0) {
+    const summary = observedRows
+      .slice(0, 8)
+      .map((r) => `${r.table_name}:${r.row_identifier}`)
+      .join(', ');
+    return `Reviewed ${observedRows.length} record(s) (${summary}) alongside active workspace documents, though automatic completion did not finalize cleanly. Please refine or narrow the requested action.`;
+  }
+  return 'I reviewed the workspace documents and records, but could not complete the operation automatically. Please refine your request.';
+}
+
+function collectPriorityTokens({ prompt, memoryTurns = [], customerContext = {} }) {
+  const rawSet = new Set();
+  const addMatches = (text) => {
+    const s = String(text || '');
+    for (const m of s.matchAll(/\b[A-Z]{1,6}(?:-[A-Z0-9]{1,8})+\b|\b[A-Z]{2,}\d{2,}\b/g)) {
+      rawSet.add(m[0]);
+    }
+    for (const tok of s.split(/[^a-zA-Z0-9_-]+/)) {
+      if (tok.length >= 4 && !/^(?:that|this|with|from|only|what|which|when|where|have|will|been|they|them|their|both|please|about|could|would|should|check|email|draft|leave)$/i.test(tok)) {
+        rawSet.add(tok);
+      }
+    }
+  };
+  addMatches(prompt);
+  if (customerContext && typeof customerContext === 'object') {
+    for (const val of Object.values(customerContext)) {
+      if (typeof val === 'string' && val.trim()) addMatches(val);
+    }
+  }
+  for (const t of Array.isArray(memoryTurns) ? memoryTurns : []) {
+    for (const k of Array.isArray(t?.touched_row_keys) ? t.touched_row_keys : []) {
+      if (k) rawSet.add(String(k));
+    }
+  }
+  return [...rawSet].slice(0, 40);
+}
+
 /**
  * Bounded ReAct Orchestrator (max 3 steps, hard ceiling 4).
  * Uses cache-ordered prompts (<=4500 tokens), Zod structured outputs with 1 self-repair retry,
@@ -311,7 +378,7 @@ async function runBoundedReActLoop({
     String(requestEntity || 'user').trim().toLowerCase() === 'customer'
       ? 'customer'
       : 'user';
-  const effectiveMaxSteps = Math.max(
+  let dynamicMaxSteps = Math.max(
     1,
     Math.min(HARD_REACT_STEP_CEILING, Number(maxSteps) || MAX_REACT_STEPS)
   );
@@ -338,24 +405,60 @@ async function runBoundedReActLoop({
   const tokenReadings = [];
   const toolTrace = [];
   let stepsTaken = 0;
+  let forceReasoningNextStep = false;
+  const priorityTokens = collectPriorityTokens({ prompt, memoryTurns, customerContext });
 
   if (routerResult?.telemetry?.estimatedTokens) {
     tokenReadings.push(routerResult.telemetry.estimatedTokens);
   }
 
-  for (let step = 1; step <= effectiveMaxSteps; step += 1) {
+  for (let step = 1; step <= dynamicMaxSteps; step += 1) {
     stepsTaken = step;
+    const grantOneRecoveryStepIfAllowed = () => {
+      if (
+        routerResult?.intent === 'AGENTIC_OPERATION' &&
+        normalizedEntity !== 'customer' &&
+        step === dynamicMaxSteps &&
+        dynamicMaxSteps < HARD_REACT_STEP_CEILING
+      ) {
+        dynamicMaxSteps += 1;
+        return true;
+      }
+      return false;
+    };
+    const activeTargetTableNames = Array.from(
+      new Set([
+        ...(Array.isArray(routerResult?.target_tables) ? routerResult.target_tables : []),
+        ...(routerResult?.primary_table ? [routerResult.primary_table] : []),
+        ...Array.from(context.loadedTablesByName.values())
+          .map((t) => t?.tableName)
+          .filter(Boolean),
+        ...memoryTurns.flatMap((m) => (Array.isArray(m?.touched_tables) ? m.touched_tables : [])),
+      ])
+    );
+
+    const stepToolDefinitions =
+      routerResult?.intent === 'AGENTIC_OPERATION' &&
+      normalizedEntity !== 'customer' &&
+      context.observedRows.length > 0 &&
+      (step === dynamicMaxSteps || forceReasoningNextStep)
+        ? toolDefinitions.filter((t) =>
+            ['propose_table_mutations', 'draft_emails', 'ask_socratic_clarification'].includes(t.name)
+          )
+        : toolDefinitions;
+
     const promptObj = buildCacheOrderedPrompt({
       entity: normalizedEntity,
-      toolDefinitions,
+      toolDefinitions: stepToolDefinitions,
       tables: context.tables,
+      targetTableNames: activeTargetTableNames,
       memoryTurns,
       rrfChunks: context.observedChunks.slice(0, 6),
       sqlObservations: observations,
       userPrompt: prompt,
       extraInstruction: buildStepInstruction({
         step,
-        maxSteps: effectiveMaxSteps,
+        maxSteps: dynamicMaxSteps,
         routerResult,
         requestEntity: normalizedEntity,
         customerContext,
@@ -364,15 +467,21 @@ async function runBoundedReActLoop({
       }),
     });
 
+    const stepTier =
+      forceReasoningNextStep ||
+      routerResult?.intent === 'AGENTIC_OPERATION' ||
+      step > 1
+        ? 'reasoning'
+        : 'fast';
+    forceReasoningNextStep = false;
+
     const { data: stepData, meta } = await invokeStructuredLLM({
       promptBlocks: promptObj.blocks,
       zodSchema: ReActStepSchema,
-      modelTier:
-        routerResult?.intent === 'AGENTIC_OPERATION' || step > 1
-          ? 'reasoning'
-          : 'fast',
+      modelTier: stepTier,
       stage: step === 1 ? 'react_step' : 'socratic_analysis',
-      maxInputTokens: 4500,
+      maxInputTokens: 3800,
+      priorityTokens,
       providerFn,
     });
     if (Number.isFinite(meta?.estimatedTokens)) {
@@ -386,34 +495,64 @@ async function runBoundedReActLoop({
         : stepData.tool_name
           ? [{ tool_name: stepData.tool_name, tool_args: stepData.tool_args || {} }]
           : [];
+    console.info(
+      `[ReAct Step ${step}/${dynamicMaxSteps}] model=${meta?.candidateKey || 'override'} action=${stepData.action} tools=[${requestedCalls.map((c) => c.tool_name).join(',')}] trimmed=${Boolean(meta?.trimmed)} trimLog=${JSON.stringify(meta?.trimLog || [])}`
+    );
 
-    if (stepData.action === 'call_tool' && requestedCalls.length > 0) {
-      const allReadOnly = requestedCalls.every((c) =>
-        ['search_docs', 'query_tables_with_lookup'].includes(c.tool_name)
-      );
+    if (
+      ['call_tool', 'socratic_pause', 'preview_ready'].includes(stepData.action) &&
+      requestedCalls.length > 0
+    ) {
+      const readToolNames = new Set(['search_docs', 'query_tables_with_lookup']);
+      const writeToolNames = new Set(['propose_table_mutations', 'draft_emails']);
+      const hasReadCalls = requestedCalls.some((c) => readToolNames.has(c.tool_name));
+      const hasWriteCalls = requestedCalls.some((c) => writeToolNames.has(c.tool_name));
+
+      // Step-1 Read-Before-Write Guard: execute read tools first so Step 2 uses real _row_ids & emails
+      let callsToExecute = requestedCalls;
+      let deferredWriteNote = null;
+      if (
+        routerResult?.intent === 'AGENTIC_OPERATION' &&
+        context.observedRows.length === 0 &&
+        hasReadCalls &&
+        hasWriteCalls &&
+        step < dynamicMaxSteps
+      ) {
+        callsToExecute = requestedCalls.filter((c) => readToolNames.has(c.tool_name));
+        deferredWriteNote = {
+          tool_name: 'react_controller',
+          ok: true,
+          note: 'Read-only tools executed first. Now call propose_table_mutations and draft_emails together in Step 2 using exact _row_id values, live numbers, and emails returned above.',
+        };
+      }
+
+      const allReadOnly = callsToExecute.every((c) => readToolNames.has(c.tool_name));
 
       let stepResults = [];
-      if (allReadOnly && requestedCalls.length > 1) {
+      if (allReadOnly && callsToExecute.length > 1) {
         stepResults = await Promise.all(
-          requestedCalls.map((c) => executeToolCall(c.tool_name, c.tool_args, context))
+          callsToExecute.map((c) => executeToolCall(c.tool_name, c.tool_args, context))
         );
       } else {
-        for (const c of requestedCalls) {
+        for (const c of callsToExecute) {
           const res = await executeToolCall(c.tool_name, c.tool_args, context);
           stepResults.push(res);
           if (context.socraticClarification) break;
         }
       }
 
-      for (let i = 0; i < requestedCalls.length; i += 1) {
+      for (let i = 0; i < callsToExecute.length; i += 1) {
         toolTrace.push({
           step,
-          tool_name: requestedCalls[i].tool_name,
+          tool_name: callsToExecute[i].tool_name,
           ok: Boolean(stepResults[i]?.ok),
         });
         if (!stepResults[i]?.ok) {
-          console.warn(`[ReAct Step ${step}] tool=${requestedCalls[i].tool_name} failed:`, stepResults[i]?.error || '');
+          console.warn(`[ReAct Step ${step}] tool=${callsToExecute[i].tool_name} failed:`, stepResults[i]?.error || '');
         }
+      }
+      if (deferredWriteNote) {
+        stepResults.push(deferredWriteNote);
       }
       observations.push({
         step,
@@ -435,18 +574,69 @@ async function runBoundedReActLoop({
       }
       // If on the final allowed step the agent just completed mutation + email staging cleanly, stop and compile preview!
       if (
-        step === effectiveMaxSteps &&
+        step === dynamicMaxSteps &&
         (context.proposedMutations.length > 0 || context.draftedEmails.length > 0) &&
         stepResults.every((r) => r.ok !== false)
       ) {
         break;
       }
+      // If a read tool ran on dynamicMaxSteps in AGENTIC_OPERATION and mutations aren't staged yet, allow 1 write recovery step
+      if (
+        step === dynamicMaxSteps &&
+        context.proposedMutations.length === 0 &&
+        !context.socraticClarification
+      ) {
+        grantOneRecoveryStepIfAllowed();
+      }
       continue;
     }
 
-    // Handle terminal Socratic pause emitted directly
+    // Recover cleanly if model emitted action="call_tool" with empty tool_calls
+    if (stepData.action === 'call_tool' && requestedCalls.length === 0) {
+      console.warn(`[ReAct Step ${step}] Empty tool_calls returned with action="call_tool"; retrying with reasoning tier.`);
+      if (step < dynamicMaxSteps || grantOneRecoveryStepIfAllowed()) {
+        observations.push({
+          step,
+          thought: stepData.thought,
+          results: [
+            {
+              tool_name: 'react_controller',
+              ok: false,
+              error:
+                'You returned action="call_tool" with an empty tool_calls array. You MUST provide concrete tool_calls (e.g., query_tables_with_lookup) OR emit action="final_answer" with a complete final_payload.answer.',
+            },
+          ],
+        });
+        forceReasoningNextStep = true;
+        continue;
+      }
+    }
+
+    // Handle terminal Socratic pause emitted directly (with or without tool call)
     if (stepData.action === 'socratic_pause' && context.socraticClarification) {
       break;
+    }
+    if (stepData.action === 'socratic_pause' && !context.socraticClarification) {
+      if (step < dynamicMaxSteps || grantOneRecoveryStepIfAllowed()) {
+        console.warn(`[ReAct Step ${step}] action="socratic_pause" emitted with empty tool_calls; retrying with reasoning tier.`);
+        observations.push({
+          step,
+          thought: stepData.thought,
+          results: [
+            {
+              tool_name: 'react_controller',
+              ok: false,
+              error:
+                'You emitted action="socratic_pause" without calling ask_socratic_clarification. Either call propose_table_mutations + draft_emails now if policy rules are clear, OR call ask_socratic_clarification with concrete socratic_questions.',
+            },
+          ],
+        });
+        forceReasoningNextStep = true;
+        continue;
+      }
+      if (normalizedEntity !== 'customer') {
+        break;
+      }
     }
 
     // Handle terminal PREVIEW_READY emitted directly
@@ -458,12 +648,13 @@ async function runBoundedReActLoop({
     }
     if (stepData.action === 'preview_ready') {
       console.warn(`[ReAct Step ${step}] Premature preview_ready without staged mutations/emails; forcing tool follow-up or synthesis.`);
-      if (step < effectiveMaxSteps) {
+      if (step < dynamicMaxSteps || grantOneRecoveryStepIfAllowed()) {
         observations.push({
           step,
           thought: stepData.thought,
           results: [{ ok: false, error: 'You must call propose_table_mutations (and draft_emails if emails requested) BEFORE emitting action="preview_ready".' }],
         });
+        forceReasoningNextStep = true;
         continue;
       }
     }
@@ -478,7 +669,7 @@ async function runBoundedReActLoop({
       context.draftedEmails.length === 0 &&
       !context.socraticClarification &&
       !context._finalAnswerNudged &&
-      step < effectiveMaxSteps
+      (step < dynamicMaxSteps || grantOneRecoveryStepIfAllowed())
     ) {
       context._finalAnswerNudged = true;
       observations.push({
@@ -507,7 +698,7 @@ async function runBoundedReActLoop({
         routerResult,
         requestEntity: normalizedEntity,
         stepsTaken,
-        effectiveMaxSteps,
+        effectiveMaxSteps: dynamicMaxSteps,
         tokenReadings,
         startedAt,
         toolTrace,
@@ -537,6 +728,45 @@ async function runBoundedReActLoop({
 
     // Fallback termination if model issued terminal action prematurely
     break;
+  }
+
+  // Unified AGENTIC_OPERATION HITL safety net: never degrade an active operation with observed rows
+  // into a generic CONVERSATIONAL narration when Socratic confirmation can compile the deterministic preview cleanly.
+  if (
+    routerResult?.intent === 'AGENTIC_OPERATION' &&
+    normalizedEntity !== 'customer' &&
+    context.observedRows.length > 0 &&
+    context.proposedMutations.length === 0 &&
+    context.draftedEmails.length === 0 &&
+    !context.socraticClarification
+  ) {
+    context.socraticClarification = {
+      conflict_summary: `Reviewed ${context.observedRows.length} workspace record(s). Confirm policy enforcement before compiling staged changes.`,
+      affected_rows_count: context.observedRows.length,
+      conflicting_rows_count: 0,
+      socratic_questions: [
+        {
+          question_id: 'policy_enforcement_mode',
+          question_text:
+            'How should this operation enforce the workspace policy and reserve/buffer constraints?',
+          options: [
+            {
+              option_id: 'enforce_policy',
+              label: 'Enforce governing workspace policy & reserve/buffer limits strictly',
+              rule_interpretation:
+                'Enforce all mandatory reserve/buffer rules strictly, apply only qualifying mutations, leave breaching rows unmutated, and notify all evaluated contacts.',
+            },
+            {
+              option_id: 'hold_for_review',
+              label: 'Hold all changes pending manual review',
+              rule_interpretation:
+                'Do not modify records or send external emails automatically; leave all items unchanged for operator review.',
+            },
+          ],
+        },
+      ],
+      citations: [],
+    };
   }
 
   // Handle CLARIFICATION_REQUIRED (Stage 1 Socratic Pause)
@@ -586,7 +816,7 @@ async function runBoundedReActLoop({
       citations: verifiedCitations,
       react_telemetry: {
         steps_taken: stepsTaken,
-        max_steps: effectiveMaxSteps,
+        max_steps: dynamicMaxSteps,
         estimated_input_tokens_per_call: tokenReadings,
         avg_estimated_input_tokens: avgTokens,
         duration_ms: Date.now() - startedAt,
@@ -668,7 +898,7 @@ async function runBoundedReActLoop({
       citations: verifiedCitations,
       react_telemetry: {
         steps_taken: stepsTaken,
-        max_steps: effectiveMaxSteps,
+        max_steps: dynamicMaxSteps,
         estimated_input_tokens_per_call: tokenReadings,
         avg_estimated_input_tokens: avgTokens,
         duration_ms: Date.now() - startedAt,
@@ -696,18 +926,28 @@ async function runBoundedReActLoop({
     return previewRes;
   }
 
-  // Force-Termination Safety: execute 1 final synthesis call summarizing findings
+  // Force-Termination Safety: execute 1 final synthesis call summarizing findings on reasoning tier
+  const synthTargetTableNames = Array.from(
+    new Set([
+      ...(Array.isArray(routerResult?.target_tables) ? routerResult.target_tables : []),
+      ...(routerResult?.primary_table ? [routerResult.primary_table] : []),
+      ...Array.from(context.loadedTablesByName.values())
+        .map((t) => t?.tableName)
+        .filter(Boolean),
+    ])
+  );
   const synthPromptObj = buildCacheOrderedPrompt({
     entity: normalizedEntity,
     toolDefinitions: null,
     tables: context.tables,
+    targetTableNames: synthTargetTableNames,
     memoryTurns,
     rrfChunks: context.observedChunks.slice(0, 6),
     sqlObservations: observations,
     userPrompt: prompt,
     extraInstruction: buildStepInstruction({
       step: stepsTaken,
-      maxSteps: effectiveMaxSteps,
+      maxSteps: dynamicMaxSteps,
       routerResult,
       requestEntity: normalizedEntity,
       customerContext,
@@ -718,19 +958,24 @@ async function runBoundedReActLoop({
   const { data: synthData, meta: synthMeta } = await invokeStructuredLLM({
     promptBlocks: synthPromptObj.blocks,
     zodSchema: ReActStepSchema,
-    modelTier: 'fast',
-    stage: 'react_step',
-    maxInputTokens: 4500,
+    modelTier: 'reasoning',
+    stage: 'socratic_analysis',
+    maxInputTokens: 3800,
+    priorityTokens,
     providerFn,
   });
   if (Number.isFinite(synthMeta?.estimatedTokens)) {
     tokenReadings.push(synthMeta.estimatedTokens);
   }
 
+  const candidateAnswer = String(synthData?.final_payload?.answer || '').trim();
+  const candidateThought = String(synthData?.thought || '').trim();
   const finalAnswerText =
-    synthData?.final_payload?.answer ||
-    synthData?.thought ||
-    'I reviewed the workspace documents and records, but could not complete the operation automatically. Please refine your request.';
+    candidateAnswer && !isRawInternalThought(candidateAnswer)
+      ? candidateAnswer
+      : candidateThought && !isRawInternalThought(candidateThought)
+        ? candidateThought
+        : buildGroundedFallbackAnswer(context.observedRows, context.observedChunks, normalizedEntity);
 
   const finalReadRes = buildFinalReadResult({
     answer: finalAnswerText,
@@ -742,7 +987,7 @@ async function runBoundedReActLoop({
     routerResult,
     requestEntity: normalizedEntity,
     stepsTaken,
-    effectiveMaxSteps,
+    effectiveMaxSteps: dynamicMaxSteps,
     tokenReadings,
     startedAt,
     toolTrace,
