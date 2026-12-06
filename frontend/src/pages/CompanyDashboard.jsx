@@ -4,7 +4,6 @@ import { useDispatch, useSelector } from 'react-redux';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   MessageSquare,
-  BarChart3,
   Plus,
   History,
   Mail,
@@ -78,7 +77,6 @@ import {
 import SheetManagementPanel from '../components/SheetManagementPanel';
 import CitationBadges from '../components/CitationBadges';
 import CitationInspectorModal from '../components/CitationInspectorModal';
-import { prefetchWorkspaceContext } from '../services/workspacePrefetch';
 
 function formatInboxTime(isoString) {
   if (!isoString) return '';
@@ -134,17 +132,14 @@ export default function CompanyDashboard() {
     announcementSendResult,
   } = useSelector((state) => state.company);
 
-  // Top Tab Navigation State ('inquiry' | 'sheets')
+  // Right-Side Customer Inquiry Slide-Over Drawer State
   const location = useLocation();
   const navigate = useNavigate();
-  const [activeTab, setActiveTab] = useState(() => {
+  const [isInquirySidebarOpen, setIsInquirySidebarOpen] = useState(() => {
     const t = new URLSearchParams(window.location.search).get('tab');
-    return t === 'sheets' ? 'sheets' : 'inquiry';
+    return t === 'inquiry';
   });
-  const [hasOpenedSheetsTab, setHasOpenedSheetsTab] = useState(() => {
-    const t = new URLSearchParams(window.location.search).get('tab');
-    return t === 'sheets';
-  });
+  const [inquiryDrawerView, setInquiryDrawerView] = useState('inbox');
   const [currentUser, setCurrentUser] = useState(() => getLoggedInUser());
   const isDemoUser = isDemoUserAccount(currentUser);
   const [activeBusinessId, setActiveBusinessId] = useState(() => getActiveBusinessId());
@@ -564,24 +559,78 @@ export default function CompanyDashboard() {
     }
   };
 
-  // Respect ?tab=sheets query param or switchCompanyTab events (e.g., returning from Google OAuth link flow)
+  // Respect ?tab=inquiry|sheets query param or sidebar toggle/switch events
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     const tabParam = params.get('tab');
-    if (tabParam === 'sheets' || tabParam === 'inquiry') {
-      setActiveTab(tabParam);
+    if (tabParam === 'inquiry') {
+      setIsInquirySidebarOpen(true);
+    } else if (tabParam === 'sheets') {
+      setIsInquirySidebarOpen(false);
     }
   }, [location.search]);
 
   useEffect(() => {
     const handleSwitchTab = (e) => {
-      if (e?.detail === 'sheets' || e?.detail === 'inquiry') {
-        setActiveTab(e.detail);
+      if (e?.detail === 'inquiry') {
+        setIsInquirySidebarOpen(true);
+      } else if (e?.detail === 'sheets') {
+        setIsInquirySidebarOpen(false);
       }
     };
+    const handleToggleSidebar = () => {
+      setIsInquirySidebarOpen((prev) => !prev);
+    };
+    const handleOpenSidebar = () => {
+      setIsInquirySidebarOpen(true);
+    };
     window.addEventListener('switchCompanyTab', handleSwitchTab);
-    return () => window.removeEventListener('switchCompanyTab', handleSwitchTab);
+    window.addEventListener('toggleCustomerInquirySidebar', handleToggleSidebar);
+    window.addEventListener('openCustomerInquirySidebar', handleOpenSidebar);
+    return () => {
+      window.removeEventListener('switchCompanyTab', handleSwitchTab);
+      window.removeEventListener('toggleCustomerInquirySidebar', handleToggleSidebar);
+      window.removeEventListener('openCustomerInquirySidebar', handleOpenSidebar);
+    };
   }, []);
+
+  // Broadcast drawer open state & total unread count to TopHeader & SheetManagementPanel
+  const totalUnreadCount = conversations.reduce(
+    (sum, conv) => sum + (Number(conv.unread_count) || 0),
+    0
+  );
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent('customerInquirySidebarState', {
+        detail: {
+          open: isInquirySidebarOpen,
+          unreadCount: totalUnreadCount,
+        },
+      })
+    );
+  }, [isInquirySidebarOpen, totalUnreadCount]);
+
+  // Close Customer Inquiry sidebar with Escape when no nested modal is open
+  useEffect(() => {
+    if (!isInquirySidebarOpen) return undefined;
+    const handleKeyDown = (e) => {
+      if (
+        e.key === 'Escape' &&
+        !showAnnouncementHistoryModal &&
+        !showUploadContactsModal &&
+        !activeInquiryCitation
+      ) {
+        setIsInquirySidebarOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    isInquirySidebarOpen,
+    showAnnouncementHistoryModal,
+    showUploadContactsModal,
+    activeInquiryCitation,
+  ]);
 
   // Subscribe to workspace switching and auth changes
   useEffect(() => {
@@ -641,45 +690,9 @@ export default function CompanyDashboard() {
     };
   }, [dispatch, currentUser?.id, activeBusinessId]);
 
+  // Scroll to bottom when conversation changes or new messages arrive inside drawer
   useEffect(() => {
-    if (activeTab === 'sheets') {
-      setHasOpenedSheetsTab(true);
-    }
-  }, [activeTab]);
-
-  // Idle background prefetch of active workspace tables, docs & synced sheets while on Customer Inquiry
-  useEffect(() => {
-    if (!currentUser?.id || !activeBusinessId || hasOpenedSheetsTab) {
-      return undefined;
-    }
-
-    let cancelled = false;
-    const runPrefetch = () => {
-      if (cancelled) return;
-      prefetchWorkspaceContext(activeBusinessId, {
-        dispatch,
-        userId: currentUser.id,
-      });
-    };
-
-    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-      const idleId = window.requestIdleCallback(runPrefetch, { timeout: 1200 });
-      return () => {
-        cancelled = true;
-        window.cancelIdleCallback(idleId);
-      };
-    }
-
-    const timerId = window.setTimeout(runPrefetch, 350);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timerId);
-    };
-  }, [dispatch, currentUser?.id, activeBusinessId, hasOpenedSheetsTab]);
-
-  // Scroll to bottom when conversation changes or new messages arrive
-  useEffect(() => {
-    if (activeTab === 'inquiry' && threadEndRef.current) {
+    if (isInquirySidebarOpen && threadEndRef.current) {
       threadEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
   }, [
@@ -687,7 +700,7 @@ export default function CompanyDashboard() {
     activeConversation?.messages?.length,
     activeGmailMessage?.id,
     gmailRepliesByThread,
-    activeTab,
+    isInquirySidebarOpen,
   ]);
 
   const handleSelectConversation = (convId) => {
@@ -840,70 +853,7 @@ export default function CompanyDashboard() {
 
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', width: '100%', minWidth: 0 }}>
-      {/* Top Navigation Tabs */}
-      <div className="workspace-nav-bar">
-        <div className="workspace-tabs-track" role="tablist" aria-label="Workspace Views">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'inquiry'}
-            className={`workspace-tab-btn ${
-              activeTab === 'inquiry' ? 'active' : ''
-            }`}
-            onClick={() => setActiveTab('inquiry')}
-          >
-            {activeTab === 'inquiry' && (
-              <motion.div
-                layoutId="active-workspace-tab-indicator"
-                className="liquid-glass-tab-slider-indigo"
-                transition={{
-                  type: 'spring',
-                  stiffness: 420,
-                  damping: 32,
-                }}
-              />
-            )}
-            <span className="workspace-tab-label">
-              <MessageSquare
-                size={15}
-                color={activeTab === 'inquiry' ? '#c4b5fd' : 'var(--text-secondary)'}
-              />
-              <span>Customer Inquiry</span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'sheets'}
-            className={`workspace-tab-btn ${
-              activeTab === 'sheets' ? 'active' : ''
-            }`}
-            onClick={() => setActiveTab('sheets')}
-          >
-            {activeTab === 'sheets' && (
-              <motion.div
-                layoutId="active-workspace-tab-indicator"
-                className="liquid-glass-tab-slider-indigo"
-                transition={{
-                  type: 'spring',
-                  stiffness: 420,
-                  damping: 32,
-                }}
-              />
-            )}
-            <span className="workspace-tab-label">
-              <BarChart3
-                size={15}
-                color={activeTab === 'sheets' ? '#34d399' : 'var(--text-secondary)'}
-              />
-              <span>Operations Management</span>
-            </span>
-          </button>
-        </div>
-      </div>
-
-      {/* Tab Content */}
+      {/* Single NotebookLM-Style Workbench */}
       {!currentUser?.id ? (
         <div
           className="portal-card"
@@ -980,18 +930,112 @@ export default function CompanyDashboard() {
         </div>
       ) : (
         <>
-          {(hasOpenedSheetsTab || activeTab === 'sheets') && (
-            <div style={{ display: activeTab === 'sheets' ? 'block' : 'none', width: '100%' }}>
-              <SheetManagementPanel />
-            </div>
-          )}
-          {activeTab !== 'sheets' && (
-            <motion.main
-              className="company-workspace-main"
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.2 }}
-            >
+          <div className="company-workbench-host">
+            <SheetManagementPanel />
+          </div>
+
+          {/* Right-Side Slide-Over Customer Inquiry Sidebar (All Screen Sizes) */}
+          <AnimatePresence>
+            {isInquirySidebarOpen && (
+              <>
+                <motion.div
+                  key="inquiry-drawer-backdrop"
+                  className="inquiry-drawer-backdrop"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.2 }}
+                  onClick={() => setIsInquirySidebarOpen(false)}
+                />
+                <motion.aside
+                  key="inquiry-drawer-panel"
+                  className="inquiry-drawer-panel"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="Customer Inquiry Sidebar"
+                  initial={{ x: '100%' }}
+                  animate={{ x: 0 }}
+                  exit={{ x: '100%' }}
+                  transition={{ type: 'spring', stiffness: 360, damping: 36 }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {/* Enhanced Drawer Header */}
+                  <div className="inquiry-drawer-header">
+                    <div className="inquiry-drawer-title-group">
+                      <div className="inquiry-drawer-icon-badge" aria-hidden="true">
+                        <MessageSquare size={17} />
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <h2 className="inquiry-drawer-title">Customer Inquiry</h2>
+                          {activeWorkspaceName && (
+                            <span className="inquiry-drawer-ws-pill">{activeWorkspaceName}</span>
+                          )}
+                          <span className="inquiry-drawer-count-pill">
+                            {conversations.length} thread{conversations.length === 1 ? '' : 's'}
+                          </span>
+                        </div>
+                        <p className="inquiry-drawer-subtitle">
+                          Omnichannel inbox, policy-grounded AI reply drafts &amp; bulk outreach
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="inquiry-drawer-header-actions">
+                      <div
+                        className="inquiry-drawer-subtabs"
+                        role="tablist"
+                        aria-label="Inquiry sidebar views"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={inquiryDrawerView === 'inbox'}
+                          className={`inquiry-drawer-subtab-btn ${inquiryDrawerView === 'inbox' ? 'is-active' : ''}`}
+                          onClick={() => setInquiryDrawerView('inbox')}
+                        >
+                          <Inbox size={13} />
+                          <span>Inbox</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={inquiryDrawerView === 'copilot'}
+                          className={`inquiry-drawer-subtab-btn ${inquiryDrawerView === 'copilot' ? 'is-active' : ''}`}
+                          onClick={() => setInquiryDrawerView('copilot')}
+                        >
+                          <Sparkles size={13} />
+                          <span>AI &amp; Bulk</span>
+                          {Boolean(aiSuggestionDraft || announcementDraft) && (
+                            <span className="inquiry-drawer-draft-dot" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="btn-warm-outlined inquiry-drawer-contacts-btn"
+                        onClick={handleOpenUploadContactsModal}
+                        title="Upload workspace customer contacts CSV"
+                      >
+                        <Plus size={13} />
+                        <span>Contacts</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="icon-action-btn inquiry-drawer-close-btn"
+                        onClick={() => setIsInquirySidebarOpen(false)}
+                        aria-label="Close Customer Inquiry sidebar"
+                        title="Close Customer Inquiry sidebar (Esc)"
+                      >
+                        <X size={18} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Drawer Split Body (Side-by-side on Desktop, Tabbed on <=1100px) */}
+                  <div className={`inquiry-drawer-body is-view-${inquiryDrawerView}`}>
           {/* Left & Center Card: Customer Inquiry Panel */}
           <section className="inquiry-main-card">
             <div className="inquiry-card-header">
@@ -3270,8 +3314,11 @@ export default function CompanyDashboard() {
               )}
             </div>
           </aside>
-        </motion.main>
-          )}
+                  </div>
+                </motion.aside>
+              </>
+            )}
+          </AnimatePresence>
         </>
       )}
 
@@ -3280,6 +3327,7 @@ export default function CompanyDashboard() {
         {showAnnouncementHistoryModal && (
           <motion.div
             className="modal-backdrop"
+            style={{ zIndex: 1150 }}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -3496,20 +3544,20 @@ export default function CompanyDashboard() {
                                 textTransform: 'uppercase',
                                 backgroundColor:
                                   ann.status === 'sent'
-                                    ? '#dcfce7'
+                                    ? 'var(--status-success-bg)'
                                     : ann.status === 'partially_sent'
-                                      ? '#fef3c7'
+                                      ? 'var(--status-warning-bg)'
                                       : ann.status === 'failed'
-                                        ? '#fee2e2'
-                                        : '#e0e7ff',
+                                        ? 'var(--status-error-bg)'
+                                        : 'var(--accent-lavender-bg)',
                                 color:
                                   ann.status === 'sent'
-                                    ? '#166534'
+                                    ? 'var(--status-success)'
                                     : ann.status === 'partially_sent'
-                                      ? '#92400e'
+                                      ? 'var(--status-warning)'
                                       : ann.status === 'failed'
-                                        ? '#991b1b'
-                                        : '#3730a3',
+                                        ? 'var(--status-error)'
+                                        : 'var(--primary-indigo-text)',
                               }}
                             >
                               {ann.status}
@@ -3525,7 +3573,7 @@ export default function CompanyDashboard() {
                             backgroundColor: 'var(--bg-card)',
                             padding: '8px 10px',
                             borderRadius: '6px',
-                            border: '1px solid var(--border-light)',
+                            border: '1px solid var(--border-warm)',
                           }}
                         >
                           {ann.body || ann.content}
@@ -3536,7 +3584,7 @@ export default function CompanyDashboard() {
                             <div
                               style={{
                                 fontSize: '11.5px',
-                                color: '#991b1b',
+                                color: 'var(--status-error)',
                                 backgroundColor: 'var(--status-error-bg)',
                                 padding: '6px 8px',
                                 borderRadius: '6px',
@@ -3577,6 +3625,7 @@ export default function CompanyDashboard() {
         {showUploadContactsModal && (
           <motion.div
             className="modal-backdrop"
+            style={{ zIndex: 1150 }}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}

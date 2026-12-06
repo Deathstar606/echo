@@ -26,6 +26,7 @@ import {
   FileText,
   Table2,
   MessageSquare,
+  Layers,
 } from 'lucide-react';
 
 import type {
@@ -1725,65 +1726,22 @@ export default function SheetManagementPanel(): React.ReactElement {
 
   const copilotWorkbenchRef = useRef<HTMLElement | null>(null);
   const copilotTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [isCopilotInViewport, setIsCopilotInViewport] = useState(true);
+  const [mobileActivePanel, setMobileActivePanel] = useState<'context' | 'content'>('content');
   const [showMobileCopilotModal, setShowMobileCopilotModal] = useState(false);
+  const [isInquiryDrawerOpen, setIsInquiryDrawerOpen] = useState(false);
 
   useEffect(() => {
-    const el = copilotWorkbenchRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
-
-    const checkViewportFallback = () => {
-      if (!copilotWorkbenchRef.current || copilotWorkbenchRef.current.offsetParent === null) {
-        setIsCopilotInViewport(false);
-        return;
+    const handleSidebarState = (e: Event) => {
+      const detail = (e as CustomEvent<{ open?: boolean }>)?.detail;
+      if (typeof detail?.open === 'boolean') {
+        setIsInquiryDrawerOpen(detail.open);
       }
-      const rect = copilotWorkbenchRef.current.getBoundingClientRect();
-      const vh = window.innerHeight || document.documentElement.clientHeight;
-      const visible = rect.top < vh * 0.92 && rect.bottom > vh * 0.08;
-      setIsCopilotInViewport(visible);
     };
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const entry = entries[0];
-        if (!entry) return;
-        if (el.offsetParent === null) {
-          setIsCopilotInViewport(false);
-          return;
-        }
-        setIsCopilotInViewport(entry.isIntersecting);
-      },
-      { threshold: 0.1 }
-    );
-    observer.observe(el);
-
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => checkViewportFallback());
-      resizeObserver.observe(el);
-    }
-    window.addEventListener('resize', checkViewportFallback);
-    checkViewportFallback();
-
+    window.addEventListener('customerInquirySidebarState', handleSidebarState);
     return () => {
-      observer.disconnect();
-      resizeObserver?.disconnect();
-      window.removeEventListener('resize', checkViewportFallback);
+      window.removeEventListener('customerInquirySidebarState', handleSidebarState);
     };
   }, []);
-
-  const handleScrollAndFocusCopilot = () => {
-    copilotTextareaRef.current?.focus({ preventScroll: true });
-    if (copilotWorkbenchRef.current) {
-      copilotWorkbenchRef.current.scrollIntoView({
-        behavior: 'smooth',
-        block: 'center',
-      });
-    }
-    window.setTimeout(() => {
-      copilotTextareaRef.current?.focus({ preventScroll: true });
-    }, 360);
-  };
 
   const handleShowAllRows = () => {
     setIsEditingSheet(false);
@@ -1793,119 +1751,203 @@ export default function SheetManagementPanel(): React.ReactElement {
     b2bWorkflow.handleClearConversationalData();
   };
 
+  const totalSourcesCount = useMemo(() => {
+    const nonSheetDocs = documents.filter((doc) => {
+      const mime = String((doc as any).mime_type || '').trim().toLowerCase();
+      const fname = String(doc.filename || '').trim().toLowerCase();
+      return (
+        !fname.endsWith('.csv') &&
+        mime !== 'application/vnd.google-apps.spreadsheet' &&
+        mime !== 'text/csv' &&
+        mime !== 'application/csv'
+      );
+    }).length;
+    return tableList.length + nonSheetDocs;
+  }, [tableList.length, documents]);
+
+  const activeContentHeaderLabel = selectedDoc
+    ? docInspection?.document?.filename || selectedDoc.filename
+    : activeEntity
+      ? activeDisplayName || activeEntity
+      : 'Content Workspace';
+
   return (
     <motion.div
-      className="sheet-management-workspace"
+      className="nlm-workbench"
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.2 }}
     >
-      {/* Multi-Source Knowledge & Table Bar (Spanning across full workspace grid) */}
-      <div style={{ gridColumn: '1 / -1', width: '100%' }}>
-        <KnowledgeSourceBar
-          activeBusinessId={activeBusinessId}
-          activeEntity={activeEntity}
-          activeDisplayName={activeDisplayName}
-          activeFileName={activeFileName}
-          tableList={tableList}
-          onSelectTable={(entity) => {
-            setSelectedDoc(null);
-            setDocInspection(null);
-            setIsEditingDoc(false);
-            setDocSaveError(null);
-            dispatch(setActiveSheetEntity(entity));
-            setWorkspaceLastActiveEntity(activeBusinessId, entity);
-            const existingRows = rowsByEntity[entity];
-            const tableMeta = availableTables.find(
-              (t) => t.entity.toLowerCase() === entity.toLowerCase()
-            );
-            const expectedCount = Number(tableMeta?.rowCount ?? 0);
-            const hasCompleteRows =
-              Array.isArray(existingRows) &&
-              (expectedCount === 0 || existingRows.length >= Math.min(expectedCount, 500));
-            if (!hasCompleteRows) {
-              dispatch(
-                loadSheetRows({
-                  entity,
-                  businessId: activeBusinessId,
-                  forceRefresh: true,
-                })
-              );
-            }
-          }}
-          onRemoveTable={handleRemoveTable}
-          onUploadCsv={(file) => {
-            setSelectedDoc(null);
-            setDocInspection(null);
-            setIsEditingDoc(false);
-            setDocSaveError(null);
-            setClientAppendError(null);
-            dispatch(importSheetCsvFile({ entity: '', file }));
-          }}
-          onOpenAddRow={handleOpenAddRowModal}
-          onOpenImportGoogleSheet={handleOpenImportSheetModal}
-          onRefreshTable={() => {
-            if (activeEntity) {
-              dispatch(
-                loadSheetRows({
-                  entity: activeEntity,
-                  businessId: activeBusinessId,
-                  forceRefresh: true,
-                })
-              );
-            } else {
-              dispatch(
-                loadBusinessSheets({
-                  businessId: activeBusinessId,
-                  forceRefresh: true,
-                })
-              );
-            }
-            loadSyncedSheets(activeBusinessId, { forceRefresh: true });
-          }}
-          documents={documents}
-          onUploadDocument={handleUploadDocument}
-          onRemoveDocument={handleRemoveDocument}
-          onSelectDocument={handleSelectDocument}
-          selectedDocumentId={selectedDoc?.doc_id || null}
-          selectedDocumentName={
-            selectedDoc
-              ? docInspection?.document?.filename || selectedDoc.filename
-              : null
-          }
-          selectedDocChunks={selectedDoc ? docInspection?.chunks || [] : []}
-          isLoadingDocChunks={docLoading}
-          onSelectDocChunk={(chunk) => {
-            const docName =
-              docInspection?.document?.filename || selectedDoc?.filename || 'Document';
-            const docId =
-              docInspection?.document?.id || selectedDoc?.doc_id || docName;
-            setSelectedChunkId(chunk.id || null);
-            setActiveCitation({
-              source_type: 'document',
-              source_id: docId,
-              source_name: docName,
-              locator: chunk.locator,
-              excerpt: chunk.raw_text,
-            });
-          }}
-          isUploadingDoc={isUploadingDoc}
-          isBusy={isBusy}
-          onRefreshDocuments={() => loadDocuments(activeBusinessId, { forceRefresh: true })}
-          syncedTables={syncedSheets.map((s) => ({
-            entity: s.table_name,
-            google_spreadsheet_id: s.google_spreadsheet_id,
-            last_synced_at: s.last_synced_at,
-          }))}
-        />
+      {/* Mobile / Tablet 2-Panel Switcher (NotebookLM Mobile Pattern: Sources vs Content) */}
+      <div className="nlm-mobile-switcher" role="tablist" aria-label="Workspace panels">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileActivePanel === 'context'}
+          className={`nlm-mobile-tab-btn ${mobileActivePanel === 'context' ? 'is-active' : ''}`}
+          onClick={() => setMobileActivePanel('context')}
+        >
+          {mobileActivePanel === 'context' && (
+            <motion.div
+              layoutId="nlm-mobile-panel-slider"
+              className="nlm-mobile-tab-slider"
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+            />
+          )}
+          <span className="nlm-mobile-tab-label">
+            <Layers size={14} />
+            <span>Sources</span>
+            <span className="nlm-mobile-tab-pill">{totalSourcesCount}</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobileActivePanel === 'content'}
+          className={`nlm-mobile-tab-btn ${mobileActivePanel === 'content' ? 'is-active' : ''}`}
+          onClick={() => setMobileActivePanel('content')}
+        >
+          {mobileActivePanel === 'content' && (
+            <motion.div
+              layoutId="nlm-mobile-panel-slider"
+              className="nlm-mobile-tab-slider"
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+            />
+          )}
+          <span className="nlm-mobile-tab-label">
+            {selectedDoc ? <FileText size={14} /> : <FileSpreadsheet size={14} />}
+            <span className="nlm-mobile-tab-text">{activeContentHeaderLabel}</span>
+          </span>
+        </button>
       </div>
 
-      {/* Left Main Card: Live Universal Spreadsheet Area */}
-      <div
-        className="portal-card sheet-panel-card sheet-table-card"
-        style={{ padding: 0, overflow: 'hidden', gap: 0, borderRadius: '14px' }}
-      >
-        <div className="sheet-card-body">
+      {/* NotebookLM 3-Panel Desktop / 2-Panel Mobile Grid */}
+      <div className={`nlm-workbench-grid is-mobile-${mobileActivePanel}`}>
+        {/* Panel 1 (Left): Workspace Sources (Tables & Documents) */}
+        <div className="nlm-col-sources">
+          <KnowledgeSourceBar
+            activeBusinessId={activeBusinessId}
+            activeEntity={activeEntity}
+            activeDisplayName={activeDisplayName}
+            activeFileName={activeFileName}
+            tableList={tableList}
+            onSelectTable={(entity) => {
+              setSelectedDoc(null);
+              setDocInspection(null);
+              setIsEditingDoc(false);
+              setDocSaveError(null);
+              dispatch(setActiveSheetEntity(entity));
+              setWorkspaceLastActiveEntity(activeBusinessId, entity);
+              const existingRows = rowsByEntity[entity];
+              const tableMeta = availableTables.find(
+                (t) => t.entity.toLowerCase() === entity.toLowerCase()
+              );
+              const expectedCount = Number(tableMeta?.rowCount ?? 0);
+              const hasCompleteRows =
+                Array.isArray(existingRows) &&
+                (expectedCount === 0 || existingRows.length >= Math.min(expectedCount, 500));
+              if (!hasCompleteRows) {
+                dispatch(
+                  loadSheetRows({
+                    entity,
+                    businessId: activeBusinessId,
+                    forceRefresh: true,
+                  })
+                );
+              }
+            }}
+            onSourceActivated={() => setMobileActivePanel('content')}
+            onRemoveTable={handleRemoveTable}
+            onUploadCsv={(file) => {
+              setSelectedDoc(null);
+              setDocInspection(null);
+              setIsEditingDoc(false);
+              setDocSaveError(null);
+              setClientAppendError(null);
+              dispatch(importSheetCsvFile({ entity: '', file }));
+            }}
+            onOpenAddRow={handleOpenAddRowModal}
+            onOpenImportGoogleSheet={handleOpenImportSheetModal}
+            onRefreshTable={() => {
+              if (activeEntity) {
+                dispatch(
+                  loadSheetRows({
+                    entity: activeEntity,
+                    businessId: activeBusinessId,
+                    forceRefresh: true,
+                  })
+                );
+              } else {
+                dispatch(
+                  loadBusinessSheets({
+                    businessId: activeBusinessId,
+                    forceRefresh: true,
+                  })
+                );
+              }
+              loadSyncedSheets(activeBusinessId, { forceRefresh: true });
+            }}
+            documents={documents}
+            onUploadDocument={handleUploadDocument}
+            onRemoveDocument={handleRemoveDocument}
+            onSelectDocument={handleSelectDocument}
+            selectedDocumentId={selectedDoc?.doc_id || null}
+            selectedDocumentName={
+              selectedDoc
+                ? docInspection?.document?.filename || selectedDoc.filename
+                : null
+            }
+            selectedDocChunks={selectedDoc ? docInspection?.chunks || [] : []}
+            isLoadingDocChunks={docLoading}
+            onSelectDocChunk={(chunk) => {
+              const docName =
+                docInspection?.document?.filename || selectedDoc?.filename || 'Document';
+              const docId =
+                docInspection?.document?.id || selectedDoc?.doc_id || docName;
+              setSelectedChunkId(chunk.id || null);
+              setActiveCitation({
+                source_type: 'document',
+                source_id: docId,
+                source_name: docName,
+                locator: chunk.locator,
+                excerpt: chunk.raw_text,
+              });
+            }}
+            isUploadingDoc={isUploadingDoc}
+            isBusy={isBusy}
+            onRefreshDocuments={() => loadDocuments(activeBusinessId, { forceRefresh: true })}
+            syncedTables={syncedSheets.map((s) => ({
+              entity: s.table_name,
+              google_spreadsheet_id: s.google_spreadsheet_id,
+              last_synced_at: s.last_synced_at,
+            }))}
+          />
+        </div>
+
+        {/* Panel 2 (Middle): Active Context Content Viewer */}
+        <div
+          className="portal-card sheet-panel-card sheet-table-card nlm-col-content"
+          style={{ padding: 0, overflow: 'hidden', gap: 0 }}
+        >
+          <div className="nlm-panel-header">
+            <div className="nlm-panel-title-group" style={{ minWidth: 0 }}>
+              <span className="nlm-panel-icon is-indigo" aria-hidden="true">
+                {selectedDoc ? <FileText size={14} /> : <FileSpreadsheet size={14} />}
+              </span>
+              <span className="nlm-panel-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {activeContentHeaderLabel}
+              </span>
+            </div>
+            <span className="nlm-panel-submeta">
+              {selectedDoc
+                ? `${docInspection?.document?.total_chunks ?? selectedDoc.chunk_count ?? 0} chunks`
+                : activeEntity
+                  ? `${activeRows.length} rows`
+                  : 'Select a source'}
+            </span>
+          </div>
+          <div className="sheet-card-body">
           {/* Status & Feedback Banners */}
           {sheetLoadError && (
             <div className="alert-banner error">
@@ -3013,27 +3055,30 @@ export default function SheetManagementPanel(): React.ReactElement {
               />
             </section>
           )}
+          </div>
+        </div>
+
+        {/* Panel 3 (Right): ChatGPT / Gemini-Style B2B Copilot Conversation */}
+        <div className="nlm-col-chat">
+          <SocraticOperationsWorkbench
+            workbenchRef={copilotWorkbenchRef}
+            composerTextareaRef={copilotTextareaRef}
+            activeEntity={activeEntity}
+            activeDisplayName={activeDisplayName}
+            workflowStatus={b2bWorkflow.workflowStatus}
+            executingStep={b2bWorkflow.executingStep}
+            workflowError={b2bWorkflow.workflowError}
+            conversationHistory={b2bWorkflow.conversationHistory}
+            isBusy={isBusy}
+            nlPrompt={nlPrompt}
+            onPromptChange={(prompt) => dispatch(setSheetNlPrompt(prompt))}
+            samplePrompts={samplePrompts}
+            onExecuteOperation={b2bWorkflow.handleExecuteOperation}
+            onDismissError={b2bWorkflow.handleDismissError}
+            onResetWorkflow={b2bWorkflow.handleResetWorkflow}
+          />
         </div>
       </div>
-
-      {/* Right Column: ChatGPT / Gemini-Style B2B Copilot Conversation */}
-      <SocraticOperationsWorkbench
-        workbenchRef={copilotWorkbenchRef}
-        composerTextareaRef={copilotTextareaRef}
-        activeEntity={activeEntity}
-        activeDisplayName={activeDisplayName}
-        workflowStatus={b2bWorkflow.workflowStatus}
-        executingStep={b2bWorkflow.executingStep}
-        workflowError={b2bWorkflow.workflowError}
-        conversationHistory={b2bWorkflow.conversationHistory}
-        isBusy={isBusy}
-        nlPrompt={nlPrompt}
-        onPromptChange={(prompt) => dispatch(setSheetNlPrompt(prompt))}
-        samplePrompts={samplePrompts}
-        onExecuteOperation={b2bWorkflow.handleExecuteOperation}
-        onDismissError={b2bWorkflow.handleDismissError}
-        onResetWorkflow={b2bWorkflow.handleResetWorkflow}
-      />
 
       {/* Citation Inspector Modal */}
       <CitationInspectorModal
@@ -3735,7 +3780,7 @@ export default function SheetManagementPanel(): React.ReactElement {
               style={{
                 width: '100%',
                 maxWidth: '540px',
-                height: 'auto',
+                height: '82dvh',
                 maxHeight: '88dvh',
                 padding: '10px',
                 display: 'flex',
@@ -3826,9 +3871,9 @@ export default function SheetManagementPanel(): React.ReactElement {
         )}
       </AnimatePresence>
 
-      {/* Mobile Floating Animated Copilot Chat Pop-up Button */}
+      {/* Mobile Floating Animated Copilot Chat Pop-up Button (Hidden when popup or Inquiry Drawer is open) */}
       <AnimatePresence>
-        {!isCopilotInViewport && !showMobileCopilotModal && (
+        {!showMobileCopilotModal && !isInquiryDrawerOpen && (
           <motion.button
             type="button"
             className="mobile-copilot-fab"

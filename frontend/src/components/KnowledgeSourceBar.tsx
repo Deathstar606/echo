@@ -1,4 +1,5 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import {
   FileSpreadsheet,
   FileText,
@@ -16,6 +17,7 @@ import {
   Link2,
   Trash2,
   ChevronDown,
+  Search,
 } from 'lucide-react';
 import type { WorkspaceDocument } from '../../../shared/types/contracts';
 import {
@@ -50,6 +52,7 @@ interface KnowledgeSourceBarProps {
   selectedDocChunks?: DocumentInspectionChunk[];
   isLoadingDocChunks?: boolean;
   onSelectDocChunk?: (chunk: DocumentInspectionChunk) => void;
+  onSourceActivated?: () => void;
   onLoadDemoScenario?: () => void;
   isSeedingDemo?: boolean;
   isUploadingDoc: boolean;
@@ -83,6 +86,7 @@ export default function KnowledgeSourceBar({
   selectedDocChunks = [],
   isLoadingDocChunks = false,
   onSelectDocChunk,
+  onSourceActivated,
   isUploadingDoc,
   isBusy,
   onRefreshDocuments,
@@ -112,8 +116,9 @@ export default function KnowledgeSourceBar({
   >(null);
   const [isRemovingSource, setIsRemovingSource] = useState(false);
   const [removeSourceError, setRemoveSourceError] = useState<string | null>(null);
-  // Mobile tab-based accordion for Structured Tables / Policy Docs ('tables' | 'docs' | null)
-  const [mobileSourceTab, setMobileSourceTab] = useState<'tables' | 'docs' | null>(null);
+  const [sourceSearchQuery, setSourceSearchQuery] = useState('');
+  const [tablesExpanded, setTablesExpanded] = useState(true);
+  const [docsExpanded, setDocsExpanded] = useState(true);
 
   // Reset modals cleanly whenever active workspace changes
   useEffect(() => {
@@ -125,7 +130,7 @@ export default function KnowledgeSourceBar({
     setDocImportSuccess(null);
     setPendingRemoval(null);
     setRemoveSourceError(null);
-    setMobileSourceTab(null);
+    setSourceSearchQuery('');
   }, [resolvedBusinessId]);
 
   const hasActiveDocument = Boolean(selectedDocumentId || selectedDocumentName);
@@ -155,6 +160,23 @@ export default function KnowledgeSourceBar({
       return !fname.endsWith('.csv');
     });
   }, [documents]);
+
+  const filteredTableList = useMemo(() => {
+    const q = sourceSearchQuery.trim().toLowerCase();
+    if (!q) return tableList;
+    return tableList.filter(
+      (t) =>
+        t.displayName.toLowerCase().includes(q) || t.entity.toLowerCase().includes(q)
+    );
+  }, [tableList, sourceSearchQuery]);
+
+  const filteredDocuments = useMemo(() => {
+    const q = sourceSearchQuery.trim().toLowerCase();
+    if (!q) return policyDocuments;
+    return policyDocuments.filter((doc) =>
+      String(doc.filename || '').toLowerCase().includes(q)
+    );
+  }, [policyDocuments, sourceSearchQuery]);
 
   const handleOpenGoogleDocModal = async () => {
     setShowGoogleDocModal(true);
@@ -273,381 +295,361 @@ export default function KnowledgeSourceBar({
   };
 
   return (
-    <div className="knowledge-source-bar-wrapper ksb-shell">
-      {/* Top Bar: Title, Resource Summary & Demo Scenario Loader */}
-      <div className="ksb-topbar">
-        <div className="ksb-title-group">
-          <div className="ksb-icon-badge" aria-hidden="true">
-            <Layers size={15} />
-          </div>
-          <div className="ksb-title-meta">
-            <span className="ksb-title-text">Workspace Knowledge Sources</span>
-            <span className="ksb-summary-pill">
-              {tableList.length} Table{tableList.length === 1 ? '' : 's'} · {policyDocuments.length} Policy Doc{policyDocuments.length === 1 ? '' : 's'}
-            </span>
-          </div>
+    <aside className="nlm-sources-panel" aria-label="Workspace Sources">
+      {/* NotebookLM-Style Panel Header */}
+      <div className="nlm-panel-header">
+        <div className="nlm-panel-title-group">
+          <span className="nlm-panel-icon is-indigo" aria-hidden="true">
+            <Layers size={14} />
+          </span>
+          <span className="nlm-panel-title">Sources</span>
+          <span className="nlm-panel-count-pill">
+            {tableList.length + policyDocuments.length}
+          </span>
         </div>
-        {(selectedDocumentName || activeDisplayName || activeEntity) && (
-          <span className="ksb-mobile-active-chip" title="Currently active source">
-            {selectedDocumentName ? `Doc: ${selectedDocumentName}` : `Table: ${activeDisplayName || activeEntity}`}
-          </span>
-        )}
+        <span className="nlm-panel-submeta">
+          {tableList.length} Table{tableList.length === 1 ? '' : 's'} · {policyDocuments.length} Doc{policyDocuments.length === 1 ? '' : 's'}
+        </span>
       </div>
 
-      {/* Mobile Tab Switcher: Shows Structured Tables or Policy Docs ONLY when clicked */}
-      <div className="ksb-mobile-tabs-bar" role="tablist" aria-label="Knowledge source categories">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mobileSourceTab === 'tables'}
-          className={`ksb-mobile-tab-btn is-tables ${mobileSourceTab === 'tables' ? 'is-active' : ''}`}
-          onClick={() => setMobileSourceTab((prev) => (prev === 'tables' ? null : 'tables'))}
-        >
-          <span className="ksb-mobile-tab-left">
-            <Database size={13} />
-            <span>Structured Tables</span>
-            <span className="ksb-mobile-tab-count">{tableList.length}</span>
-          </span>
-          <ChevronDown
-            size={14}
-            className={`ksb-mobile-tab-chevron ${mobileSourceTab === 'tables' ? 'is-open' : ''}`}
+      {/* Quick Filter Input */}
+      <div className="nlm-sources-search-wrap">
+        <div className="nlm-sources-search-box">
+          <Search size={13} className="nlm-sources-search-icon" />
+          <input
+            type="text"
+            className="nlm-sources-search-input"
+            value={sourceSearchQuery}
+            onChange={(e) => setSourceSearchQuery(e.target.value)}
+            placeholder="Filter tables & documents..."
+            aria-label="Filter tables and documents"
           />
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mobileSourceTab === 'docs'}
-          className={`ksb-mobile-tab-btn is-docs ${mobileSourceTab === 'docs' ? 'is-active' : ''}`}
-          onClick={() => setMobileSourceTab((prev) => (prev === 'docs' ? null : 'docs'))}
-        >
-          <span className="ksb-mobile-tab-left">
-            <FileText size={13} />
-            <span>Policy Docs</span>
-            <span className="ksb-mobile-tab-count">{policyDocuments.length}</span>
-          </span>
-          <ChevronDown
-            size={14}
-            className={`ksb-mobile-tab-chevron ${mobileSourceTab === 'docs' ? 'is-open' : ''}`}
-          />
-        </button>
+          {sourceSearchQuery && (
+            <button
+              type="button"
+              className="nlm-sources-search-clear"
+              onClick={() => setSourceSearchQuery('')}
+              aria-label="Clear source filter"
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Unified Split Panes: Structured Tables & Policy Documents */}
-      <div className={`ksb-split-grid is-mobile-tab-${mobileSourceTab || 'none'}`}>
-        {/* Pane 1: Structured Relational Tables (CSV/DB) */}
-        <section className="ksb-pane ksb-pane-tables" aria-label="Structured tables">
-          <div className="ksb-pane-header">
-            <div className="ksb-pane-title">
+      {/* Scrollable Vertical Categories: Tables & Documents */}
+      <div className="nlm-sources-body">
+        {/* Category 1: Tables */}
+        <section className="nlm-source-category" aria-label="Tables">
+          <button
+            type="button"
+            className="nlm-category-header-btn"
+            onClick={() => setTablesExpanded((prev) => !prev)}
+            aria-expanded={tablesExpanded}
+          >
+            <div className="nlm-category-title-left">
               <span className="ksb-pane-dot is-indigo" aria-hidden="true">
                 <Database size={12} />
               </span>
-              <span>Structured Tables</span>
-              <span className="ksb-pane-subtag">CSV / DB</span>
+              <span>Tables</span>
+              <span className="nlm-category-count">{tableList.length}</span>
             </div>
+            <ChevronDown
+              size={14}
+              className={`nlm-category-chevron ${tablesExpanded ? 'is-open' : ''}`}
+            />
+          </button>
 
-            <div className="ksb-actions-group">
-              <button
-                type="button"
-                className="ksb-action-btn is-emerald"
-                onClick={onOpenImportGoogleSheet}
-                disabled={isBusy}
-                title="Import and 2-way sync a Google Sheet into this workspace"
-              >
-                <ExternalLink size={11.5} />
-                <span>Import Sheet</span>
-              </button>
+          {tablesExpanded && (
+            <div className="nlm-category-content">
+              <div className="nlm-category-actions">
+                <input
+                  ref={csvInputRef}
+                  type="file"
+                  accept=".csv"
+                  style={{ display: 'none' }}
+                  onChange={handleCsvChange}
+                />
+                <button
+                  type="button"
+                  className="nlm-mini-action-btn"
+                  onClick={() => csvInputRef.current?.click()}
+                  disabled={isBusy}
+                  title="Upload CSV to replace or create table"
+                >
+                  <Upload size={11} />
+                  <span>Upload CSV</span>
+                </button>
+                <button
+                  type="button"
+                  className="nlm-mini-action-btn is-emerald"
+                  onClick={onOpenImportGoogleSheet}
+                  disabled={isBusy}
+                  title="Import and 2-way sync a Google Sheet into this workspace"
+                >
+                  <ExternalLink size={11} />
+                  <span>Import Sheet</span>
+                </button>
+                <button
+                  type="button"
+                  className="nlm-mini-action-btn is-indigo"
+                  onClick={onOpenAddRow}
+                  disabled={isBusy || !activeEntity}
+                  title={
+                    activeEntity
+                      ? 'Add new row to active table'
+                      : 'Upload or select a CSV table first'
+                  }
+                >
+                  <PlusCircle size={11} />
+                  <span>Row</span>
+                </button>
+              </div>
 
-              <input
-                ref={csvInputRef}
-                type="file"
-                accept=".csv"
-                style={{ display: 'none' }}
-                onChange={handleCsvChange}
-              />
-              <button
-                type="button"
-                className="ksb-action-btn"
-                onClick={() => csvInputRef.current?.click()}
-                disabled={isBusy}
-                title="Upload CSV to replace or create table"
-              >
-                <Upload size={11.5} />
-                <span>Upload CSV</span>
-              </button>
-
-              <button
-                type="button"
-                className="ksb-action-btn is-indigo"
-                onClick={onOpenAddRow}
-                disabled={isBusy || !activeEntity}
-                title={
-                  activeEntity
-                    ? 'Add new row to active table'
-                    : 'Upload or select a CSV table first'
-                }
-              >
-                <PlusCircle size={11.5} />
-                <span>Add Row</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="ksb-pills-row">
-            {tableList.length === 0 ? (
-              <span className="ksb-empty-hint">
-                No tables in this workspace yet. Import a Google Sheet, upload a CSV, or load the demo scenario.
-              </span>
-            ) : (
-              tableList.map((t) => {
-                const isActive =
-                  !hasActiveDocument &&
-                  Boolean(activeEntity) &&
-                  t.entity.toLowerCase() === activeEntity.toLowerCase();
-                const isSynced = syncedTableMap.has(t.entity.toLowerCase());
-                return (
-                  <div
-                    key={t.entity}
-                    className={`ksb-source-pill ksb-table-pill ${isActive ? 'is-active' : ''}`}
-                  >
-                    <button
-                      type="button"
-                      className="ksb-pill-main-btn"
-                      onClick={() => onSelectTable(t.entity)}
-                      title={`Switch to table "${t.displayName}" (${t.rowCount} rows)${isSynced ? ' [Synced with Google Sheets]' : ''}`}
-                    >
-                      <FileSpreadsheet size={13} className="ksb-pill-icon" />
-                      <span className="ksb-pill-label">{t.displayName}</span>
-                      {isSynced && (
-                        <span
-                          className={`ksb-pill-subbadge ${isActive ? 'is-active' : 'is-synced'}`}
-                          title="2-Way Synced with Google Sheets"
-                        >
-                          Sheets
-                        </span>
-                      )}
-                      <span className={`ksb-pill-count ${isActive ? 'is-active' : ''}`}>
-                        {t.rowCount}
-                      </span>
-                    </button>
-                    {onRemoveTable && (
-                      <button
-                        type="button"
-                        className={`ksb-pill-remove-btn ${isActive ? 'is-active' : ''}`}
-                        disabled={isBusy || isRemovingSource}
-                        onClick={() => {
-                          setRemoveSourceError(null);
-                          setPendingRemoval({
-                            kind: 'table',
-                            entity: t.entity,
-                            label: t.displayName || t.entity,
-                            rowCount: t.rowCount,
-                          });
-                        }}
-                        title={`Remove "${t.displayName}" from workspace database`}
-                        aria-label={`Remove sheet ${t.displayName}`}
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    )}
+              <div className="nlm-source-list">
+                {filteredTableList.length === 0 ? (
+                  <div className="nlm-source-empty">
+                    {tableList.length === 0
+                      ? 'No tables yet. Upload a CSV or import a Google Sheet.'
+                      : 'No tables match your filter.'}
                   </div>
-                );
-              })
-            )}
-          </div>
+                ) : (
+                  filteredTableList.map((t) => {
+                    const isActive =
+                      !hasActiveDocument &&
+                      Boolean(activeEntity) &&
+                      t.entity.toLowerCase() === activeEntity.toLowerCase();
+                    const isSynced = syncedTableMap.has(t.entity.toLowerCase());
+                    return (
+                      <div
+                        key={t.entity}
+                        className={`nlm-source-row is-table ${isActive ? 'is-active' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="nlm-source-row-btn"
+                          onClick={() => {
+                            onSelectTable(t.entity);
+                            onSourceActivated?.();
+                          }}
+                          title={`Open table "${t.displayName}" (${t.rowCount} rows)${isSynced ? ' [Synced with Google Sheets]' : ''}`}
+                        >
+                          <span className="nlm-source-row-icon">
+                            <FileSpreadsheet size={14} />
+                          </span>
+                          <span className="nlm-source-row-main">
+                            <span className="nlm-source-row-name">{t.displayName}</span>
+                            <span className="nlm-source-row-meta">
+                              {t.rowCount} row{t.rowCount === 1 ? '' : 's'}
+                              {isSynced ? ' · Sheets Sync' : ''}
+                            </span>
+                          </span>
+                        </button>
+                        {onRemoveTable && (
+                          <button
+                            type="button"
+                            className={`ksb-pill-remove-btn ${isActive ? 'is-active' : ''}`}
+                            disabled={isBusy || isRemovingSource}
+                            onClick={() => {
+                              setRemoveSourceError(null);
+                              setPendingRemoval({
+                                kind: 'table',
+                                entity: t.entity,
+                                label: t.displayName || t.entity,
+                                rowCount: t.rowCount,
+                              });
+                            }}
+                            title={`Remove "${t.displayName}" from workspace database`}
+                            aria-label={`Remove sheet ${t.displayName}`}
+                          >
+                            <Trash2 size={11.5} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
         </section>
 
-        {/* Pane 2: Unstructured Knowledge Documents (PDF/TXT/MD/GDOC) */}
-        <section className="ksb-pane ksb-pane-docs" aria-label="Policy and notice documents">
-          <div className="ksb-pane-header">
-            <div className="ksb-pane-title">
+        {/* Category 2: Documents */}
+        <section className="nlm-source-category" aria-label="Documents">
+          <button
+            type="button"
+            className="nlm-category-header-btn"
+            onClick={() => setDocsExpanded((prev) => !prev)}
+            aria-expanded={docsExpanded}
+          >
+            <div className="nlm-category-title-left">
               <span className="ksb-pane-dot is-blue" aria-hidden="true">
                 <FileText size={12} />
               </span>
-              <span>Policy &amp; Notice Docs</span>
-              <span className="ksb-pane-subtag">PDF / MD / GDOC</span>
+              <span>Documents</span>
+              <span className="nlm-category-count">{policyDocuments.length}</span>
             </div>
+            <ChevronDown
+              size={14}
+              className={`nlm-category-chevron ${docsExpanded ? 'is-open' : ''}`}
+            />
+          </button>
 
-            <div className="ksb-actions-group">
-              <button
-                type="button"
-                className="ksb-action-btn is-blue"
-                onClick={handleOpenGoogleDocModal}
-                disabled={isBusy}
-                title="Import and index a document from Google Docs"
-              >
-                <ExternalLink size={11.5} />
-                <span>Import Doc</span>
-              </button>
-
-              <input
-                ref={docInputRef}
-                type="file"
-                accept=".pdf,.md,.markdown,.txt"
-                style={{ display: 'none' }}
-                onChange={handleDocChange}
-              />
-              <button
-                type="button"
-                className="ksb-action-btn"
-                onClick={() => docInputRef.current?.click()}
-                disabled={isUploadingDoc || isBusy}
-                title="Upload an unstructured business document (.pdf, .md, .txt)"
-              >
-                <FileUp size={11.5} />
-                <span>{isUploadingDoc ? 'Ingesting...' : 'Upload Doc'}</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="ksb-pills-row">
-            {policyDocuments.length === 0 ? (
-              <span className="ksb-empty-hint">
-                No policy docs loaded yet. Upload a PDF/MD, import a Google Doc, or load the demo scenario.
-              </span>
-            ) : (
-              policyDocuments.map((doc) => {
-                const isGDoc =
-                  doc.filename.endsWith('.gdoc') ||
-                  (doc as any).mime_type === 'application/vnd.google-apps.document';
-                const isDocActive = Boolean(
-                  (selectedDocumentId && doc.doc_id === selectedDocumentId) ||
-                    (selectedDocumentName &&
-                      doc.filename.toLowerCase() === selectedDocumentName.toLowerCase())
-                );
-                return (
-                  <div
-                    key={doc.doc_id || doc.filename}
-                    className={`ksb-source-pill ksb-doc-pill ${isGDoc && !isDocActive ? 'is-gdoc' : ''} ${onSelectDocument ? 'is-clickable' : ''} ${isDocActive ? 'is-active' : ''}`}
-                  >
-                    <button
-                      type="button"
-                      className="ksb-pill-main-btn"
-                      onClick={() => onSelectDocument?.(doc)}
-                      title={`View full document "${doc.filename}" (${doc.page_count} page(s), ${doc.chunk_count} chunk(s))${isGDoc ? ' [Google Docs RAG Ingested]' : ''}`}
-                    >
-                      <FileText size={13} className="ksb-pill-icon" />
-                      <span className="ksb-pill-label ksb-doc-name">{doc.filename}</span>
-                      {isGDoc && <span className="ksb-pill-gdoc-tag">GDOC</span>}
-                      <span className={`ksb-pill-count ${isDocActive ? 'is-active' : 'is-doc'}`}>
-                        {doc.chunk_count} chunks
-                      </span>
-                    </button>
-                    {onRemoveDocument && doc.doc_id && (
-                      <button
-                        type="button"
-                        className={`ksb-pill-remove-btn ${isDocActive ? 'is-active' : 'is-doc'}`}
-                        disabled={isBusy || isRemovingSource}
-                        onClick={() => {
-                          setRemoveSourceError(null);
-                          setPendingRemoval({
-                            kind: 'doc',
-                            doc,
-                            label: doc.filename,
-                            chunkCount: Number(doc.chunk_count || 0),
-                          });
-                        }}
-                        title={`Remove "${doc.filename}" and all indexed chunks`}
-                        aria-label={`Remove document ${doc.filename}`}
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </section>
-      </div>
-
-      {/* Active Document Designated Chunks Strip (Pill-Shaped) */}
-      {hasActiveDocument && onSelectDocChunk && (
-        <div
-          aria-label="Selected document chunks"
-          style={{
-            backgroundColor: 'var(--bg-card)',
-            border: '1px solid var(--border-warm)',
-            borderRadius: '10px',
-            padding: '8px 12px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '6px',
-          }}
-        >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '8px',
-              flexWrap: 'wrap',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
-              <FileText size={13} color="#2563eb" />
-              <span>
-                Document Chunks{selectedDocumentName ? `: ${selectedDocumentName}` : ''}
-              </span>
-              <span className="ksb-pill-count is-doc">
-                {selectedDocChunks.length} chunk{selectedDocChunks.length === 1 ? '' : 's'}
-              </span>
-            </div>
-            <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-              Click any chunk pill to inspect its contents
-            </span>
-          </div>
-
-          {isLoadingDocChunks ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--text-secondary)', padding: '2px 0' }}>
-              <Loader2 size={13} className="spin" />
-              <span>Loading document chunks...</span>
-            </div>
-          ) : selectedDocChunks.length === 0 ? (
-            <span className="ksb-empty-hint">
-              No chunks indexed for this document.
-            </span>
-          ) : (
-            <div
-              className="ksb-pills-row"
-              style={{ maxHeight: '110px', overflowY: 'auto', paddingRight: '2px' }}
-            >
-              {selectedDocChunks.map((chunk) => (
+          {docsExpanded && (
+            <div className="nlm-category-content">
+              <div className="nlm-category-actions">
+                <input
+                  ref={docInputRef}
+                  type="file"
+                  accept=".pdf,.md,.markdown,.txt"
+                  style={{ display: 'none' }}
+                  onChange={handleDocChange}
+                />
                 <button
-                  key={chunk.id || chunk.chunk_index}
                   type="button"
-                  className="ksb-source-pill ksb-doc-pill is-clickable"
-                  style={{ padding: '4px 10px', gap: '6px' }}
-                  onClick={() => onSelectDocChunk(chunk)}
-                  title={`${chunk.locator}\nClick to view chunk popup`}
+                  className="nlm-mini-action-btn"
+                  onClick={() => docInputRef.current?.click()}
+                  disabled={isUploadingDoc || isBusy}
+                  title="Upload an unstructured business document (.pdf, .md, .txt)"
                 >
-                  <span className="ksb-pill-count is-doc">#{chunk.chunk_index + 1}</span>
-                  <span className="ksb-pill-label" style={{ maxWidth: '220px' }}>
-                    {chunk.locator}
-                  </span>
+                  <FileUp size={11} />
+                  <span>{isUploadingDoc ? 'Ingesting...' : 'Upload Doc'}</span>
                 </button>
-              ))}
+                <button
+                  type="button"
+                  className="nlm-mini-action-btn is-blue"
+                  onClick={handleOpenGoogleDocModal}
+                  disabled={isBusy}
+                  title="Import and index a document from Google Docs"
+                >
+                  <ExternalLink size={11} />
+                  <span>Import Doc</span>
+                </button>
+              </div>
+
+              <div className="nlm-source-list">
+                {filteredDocuments.length === 0 ? (
+                  <div className="nlm-source-empty">
+                    {policyDocuments.length === 0
+                      ? 'No documents yet. Upload a PDF/MD or import a Google Doc.'
+                      : 'No documents match your filter.'}
+                  </div>
+                ) : (
+                  filteredDocuments.map((doc) => {
+                    const isGDoc =
+                      doc.filename.endsWith('.gdoc') ||
+                      (doc as any).mime_type === 'application/vnd.google-apps.document';
+                    const isDocActive = Boolean(
+                      (selectedDocumentId && doc.doc_id === selectedDocumentId) ||
+                        (selectedDocumentName &&
+                          doc.filename.toLowerCase() === selectedDocumentName.toLowerCase())
+                    );
+                    return (
+                      <div
+                        key={doc.doc_id || doc.filename}
+                        className={`nlm-source-row is-doc ${isDocActive ? 'is-active' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="nlm-source-row-btn"
+                          onClick={() => {
+                            onSelectDocument?.(doc);
+                            onSourceActivated?.();
+                          }}
+                          title={`View full document "${doc.filename}" (${doc.page_count} page(s), ${doc.chunk_count} chunk(s))${isGDoc ? ' [Google Docs RAG Ingested]' : ''}`}
+                        >
+                          <span className="nlm-source-row-icon">
+                            <FileText size={14} />
+                          </span>
+                          <span className="nlm-source-row-main">
+                            <span className="nlm-source-row-name">{doc.filename}</span>
+                            <span className="nlm-source-row-meta">
+                              {doc.chunk_count} chunk{doc.chunk_count === 1 ? '' : 's'}
+                              {isGDoc ? ' · GDOC' : ''}
+                            </span>
+                          </span>
+                        </button>
+                        {onRemoveDocument && doc.doc_id && (
+                          <button
+                            type="button"
+                            className={`ksb-pill-remove-btn ${isDocActive ? 'is-active' : 'is-doc'}`}
+                            disabled={isBusy || isRemovingSource}
+                            onClick={() => {
+                              setRemoveSourceError(null);
+                              setPendingRemoval({
+                                kind: 'doc',
+                                doc,
+                                label: doc.filename,
+                                chunkCount: Number(doc.chunk_count || 0),
+                              });
+                            }}
+                            title={`Remove "${doc.filename}" and all indexed chunks`}
+                            aria-label={`Remove document ${doc.filename}`}
+                          >
+                            <Trash2 size={11.5} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
             </div>
           )}
-        </div>
-      )}
+        </section>
 
-      {/* Google Docs Import Modal */}
-      {showGoogleDocModal && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            backgroundColor: 'rgba(15, 23, 42, 0.45)',
-            backdropFilter: 'blur(3px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 9999,
-            padding: '16px',
-          }}
-          onClick={() => setShowGoogleDocModal(false)}
-        >
+        {/* Active Document Indexed Chunks Quick Inspector */}
+        {hasActiveDocument && onSelectDocChunk && (
+          <section className="nlm-source-chunks-box" aria-label="Selected document chunks">
+            <div className="nlm-source-chunks-header">
+              <span>Indexed Chunks</span>
+              <span className="nlm-category-count">{selectedDocChunks.length}</span>
+            </div>
+            {isLoadingDocChunks ? (
+              <div className="nlm-source-empty" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <Loader2 size={12} className="spin" />
+                <span>Loading chunks...</span>
+              </div>
+            ) : selectedDocChunks.length === 0 ? (
+              <div className="nlm-source-empty">No chunks indexed for this document.</div>
+            ) : (
+              <div className="nlm-source-chunks-pills">
+                {selectedDocChunks.map((chunk) => (
+                  <button
+                    key={chunk.id || chunk.chunk_index}
+                    type="button"
+                    className="nlm-chunk-chip"
+                    onClick={() => onSelectDocChunk(chunk)}
+                    title={`${chunk.locator}\nClick to inspect chunk`}
+                  >
+                    <span className="nlm-chunk-chip-idx">#{chunk.chunk_index + 1}</span>
+                    <span className="nlm-chunk-chip-loc">{chunk.locator}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+      </div>
+
+      {/* Google Docs Import Modal (Portal to document.body) */}
+      {showGoogleDocModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            style={{
+              position: 'fixed',
+              inset: 0,
+              backgroundColor: 'rgba(6, 7, 14, 0.72)',
+              backdropFilter: 'blur(4px)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 9999,
+              padding: '16px',
+            }}
+            onClick={() => setShowGoogleDocModal(false)}
+          >
           <div
             style={{
               backgroundColor: 'var(--bg-card)',
@@ -941,18 +943,21 @@ export default function KnowledgeSourceBar({
               </>
             )}
           </div>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
 
-      {/* Remove Knowledge Source Confirmation Modal */}
-      {pendingRemoval && (
-        <div
-          className="modal-backdrop"
-          style={{ zIndex: 9999 }}
-          onClick={() => {
-            if (!isRemovingSource) setPendingRemoval(null);
-          }}
-        >
+      {/* Remove Knowledge Source Confirmation Modal (Portal to document.body) */}
+      {pendingRemoval &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="modal-backdrop"
+            style={{ zIndex: 9999 }}
+            onClick={() => {
+              if (!isRemovingSource) setPendingRemoval(null);
+            }}
+          >
           <div
             className="modal-card liquid-glass-modal"
             style={{ maxWidth: '450px', gap: '14px', borderRadius: '16px' }}
@@ -1002,7 +1007,7 @@ export default function KnowledgeSourceBar({
               style={{
                 padding: '11px 13px',
                 borderRadius: '10px',
-                backgroundColor: '#faf7f2',
+                backgroundColor: 'var(--bg-subtle-warm)',
                 border: '1px solid var(--border-warm)',
                 fontSize: '12.5px',
                 lineHeight: 1.5,
@@ -1089,8 +1094,9 @@ export default function KnowledgeSourceBar({
               </button>
             </div>
           </div>
-        </div>
-      )}
-    </div>
+        </div>,
+          document.body
+        )}
+    </aside>
   );
 }

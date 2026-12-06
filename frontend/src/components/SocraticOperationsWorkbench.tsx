@@ -85,9 +85,9 @@ export default function SocraticOperationsWorkbench({
       className="copilot-side-card socratic-operations-workbench b2b-chat-panel"
     >
       {/* Compact Header */}
-      <div className="copilot-header b2b-chat-header">
+      <div className="copilot-header b2b-chat-header nlm-panel-header">
         <div className="copilot-title" style={{ minWidth: 0 }}>
-          <Sparkles size={16} color="#d97706" style={{ flexShrink: 0 }} />
+          <Sparkles size={15} color="var(--primary-indigo-text)" style={{ flexShrink: 0 }} />
           <span style={{ lineHeight: 1.25 }}>B2B Operations Copilot</span>
         </div>
 
@@ -105,7 +105,7 @@ export default function SocraticOperationsWorkbench({
               style={{
                 fontSize: "10.5px",
                 fontWeight: 700,
-                color: "var(--primary-indigo)",
+                color: "var(--primary-indigo-text)",
                 padding: "2px 8px",
                 borderRadius: "999px",
               }}
@@ -284,8 +284,8 @@ export default function SocraticOperationsWorkbench({
           <textarea
             ref={textareaRef}
             className="b2b-chat-textarea"
-            rows={4}
-            style={{ minHeight: "96px" }}
+            rows={3}
+            style={{ minHeight: "64px" }}
             placeholder="Message B2B Operations Copilot... (Enter to send)"
             value={nlPrompt}
             onChange={(e) => onPromptChange(e.target.value)}

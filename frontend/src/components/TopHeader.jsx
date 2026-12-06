@@ -2,7 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
-  Plug,
+  MessageSquare,
   Building2,
   X,
   Copy,
@@ -19,7 +19,6 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
-  checkBackendHealth,
   getGoogleAuthStatusApi,
   getGoogleAuthUrlApi,
   getUserWorkspacesApi,
@@ -49,7 +48,8 @@ export default function TopHeader() {
   const location = useLocation();
   const navigate = useNavigate();
   const hoverPrefetchTimerRef = useRef(null);
-  const [apiConnected, setApiConnected] = useState(true);
+  const [isInquiryDrawerOpen, setIsInquiryDrawerOpen] = useState(false);
+  const [inquiryUnreadCount, setInquiryUnreadCount] = useState(0);
 
   const [currentUser, setCurrentUser] = useState(() => getLoggedInUser());
   const [currentWsId, setCurrentWsId] = useState(() => getActiveWorkspaceId());
@@ -289,22 +289,21 @@ export default function TopHeader() {
     };
   }, [currentUser?.id]);
 
-  // Health check polling
+  // Sync Customer Inquiry right-sidebar state and unread count from CompanyDashboard
   useEffect(() => {
-    let mounted = true;
-    async function verifyHealth() {
-      try {
-        await checkBackendHealth();
-        if (mounted) setApiConnected(true);
-      } catch {
-        if (mounted) setApiConnected(false);
+    const handleSidebarState = (e) => {
+      if (e?.detail) {
+        if (typeof e.detail.open === 'boolean') {
+          setIsInquiryDrawerOpen(e.detail.open);
+        }
+        if (typeof e.detail.unreadCount === 'number') {
+          setInquiryUnreadCount(e.detail.unreadCount);
+        }
       }
-    }
-    verifyHealth();
-    const interval = setInterval(verifyHealth, 15000);
+    };
+    window.addEventListener('customerInquirySidebarState', handleSidebarState);
     return () => {
-      mounted = false;
-      clearInterval(interval);
+      window.removeEventListener('customerInquirySidebarState', handleSidebarState);
     };
   }, []);
 
@@ -867,26 +866,30 @@ export default function TopHeader() {
           )}
         </div>
 
-        {/* Right Cluster: API Status & User Account / Auth Controls */}
+        {/* Right Cluster: Customer Inquiry Drawer Trigger & User Account */}
         <div className="header-right-cluster">
-          <div
-            className="api-status-indicator"
-            title={
-              apiConnected
-                ? 'Connected to Echo Node.js Backend'
-                : 'Backend Unreachable'
-            }
-          >
-            <Plug
-              size={14}
-              style={{
-                color: apiConnected ? 'var(--text-primary)' : '#f87171',
-                transform: 'rotate(45deg)',
+          {effectiveUser && location.pathname.startsWith('/company') && (
+            <button
+              type="button"
+              className={`inquiry-drawer-trigger-btn ${isInquiryDrawerOpen ? 'is-open' : ''}`}
+              onClick={() => {
+                setShowWsDropdown(false);
+                setShowUserDropdown(false);
+                window.dispatchEvent(new Event('toggleCustomerInquirySidebar'));
               }}
-            />
-            <span className={`api-status-dot ${apiConnected ? '' : 'offline'}`} />
-            <span>{apiConnected ? 'API Connected' : 'API Offline'}</span>
-          </div>
+              aria-expanded={isInquiryDrawerOpen}
+              aria-label="Toggle Customer Inquiry sidebar"
+              title="Open Customer Inquiry & Bulk Send Sidebar"
+            >
+              <MessageSquare size={15} />
+              <span className="inquiry-drawer-trigger-label">Customer Inquiry</span>
+              {inquiryUnreadCount > 0 && (
+                <span className="inquiry-drawer-trigger-badge">
+                  {inquiryUnreadCount > 99 ? '99+' : inquiryUnreadCount}
+                </span>
+              )}
+            </button>
+          )}
 
           {effectiveUser ? (
             <div ref={userDropdownRef} className="user-menu-wrap" style={{ position: 'relative' }}>
