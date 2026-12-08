@@ -114,6 +114,7 @@ async function callUnderlyingProvider({
   stage,
   thinkingBudget,
   timeoutMs,
+  maxTokens = null,
   providerFn,
   isRepair = false,
   excludeCandidates = [],
@@ -152,6 +153,7 @@ async function callUnderlyingProvider({
     expectJson: true,
     jsonSchema: jsonSchema || null,
     temperature: 0.1,
+    maxTokens: maxTokens || undefined,
     operationName: isRepair ? `${effectiveStage}_repair` : effectiveStage,
     timeoutMs: timeoutMs || undefined,
     thinkingBudget: effectiveThinkingBudget,
@@ -233,6 +235,7 @@ async function invokeStructuredLLM({
   stage = null,
   thinkingBudget = null,
   timeoutMs = null,
+  maxTokens = null,
   providerFn = null,
 }) {
   if (!zodSchema || typeof zodSchema.safeParse !== 'function') {
@@ -287,6 +290,7 @@ async function invokeStructuredLLM({
       stage,
       thinkingBudget,
       timeoutMs,
+      maxTokens,
       providerFn,
       isRepair: false,
     });
@@ -388,6 +392,7 @@ async function invokeStructuredLLM({
         stage,
         thinkingBudget,
         timeoutMs,
+        maxTokens,
         providerFn: null,
         isRepair: false,
         excludeCandidates: [firstCandidateKey],

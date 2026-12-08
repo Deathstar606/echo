@@ -2,7 +2,13 @@ const crypto = require('node:crypto');
 const { buildCacheOrderedPrompt } = require('../llm/promptTemplates');
 const { invokeStructuredLLM } = require('../llm/structuredOutputService');
 const { ReActStepSchema } = require('../llm/schemas');
-const { verifyCitations, buildDocumentCitation, buildTableRowCitation, resolveRowIdentifier } = require('../rag/crossRagService');
+const {
+  verifyCitations,
+  buildDocumentCitation,
+  buildTableRowCitation,
+  resolveRowIdentifier,
+  fetchReferencedDocumentCoalescedChunks,
+} = require('../rag/crossRagService');
 const { recordTurnState } = require('../memory/turnMemoryService');
 const { saveWorkflowState } = require('./socraticWorkflowStore');
 const {
@@ -127,7 +133,11 @@ function buildStepInstruction({
   requestEntity,
   customerContext,
   hasObservedRows = false,
+  hasReferencedDoc = false,
   mutationsStagedCount = 0,
+  stagedMutations = [],
+  mutatedContacts = [],
+  requestsEmail = true,
   forceSynthesis = false,
 }) {
   const isOperation = routerResult?.intent === 'AGENTIC_OPERATION' && requestEntity !== 'customer';
@@ -136,8 +146,11 @@ function buildStepInstruction({
     'OUTPUT JSON SHAPE: { "thought": string, "action": "call_tool"|"final_answer"|"socratic_pause"|"preview_ready", "tool_calls"?: [{ "tool_name": string, "tool_args": object }], "final_payload"?: { "answer": string, "category"?: string, "highlighted_row_ids"?: string[], "citations"?: [{ "source_type": "document"|"table", "chunk_id"?: string, "source_name": string, "locator"?: string, "row_identifier"?: string }] } }';
 
   if (forceSynthesis) {
+    const docRule = hasReferencedDoc
+      ? ' List EVERY matching item/product/record across ALL pages and sections of the referenced document that appears in the live table rows above.'
+      : '';
     return `FINAL SYNTHESIS STEP (Tool calling disabled; CURRENT_DATE UTC: ${currentDateIso}):
-Synthesize your final grounded JSON response now strictly using the observed RRF chunks and PostgreSQL tool results above.
+Synthesize your final grounded JSON response now strictly using the observed RRF chunks and PostgreSQL tool results above.${docRule}
 ${schemaHint}
 Return action="final_answer" with final_payload.answer, highlighted_row_ids, and verified citations.`;
   }
@@ -153,31 +166,67 @@ ${schemaHint}`;
   }
 
   if (isOperation) {
-    const stepGuidance = mutationsStagedCount > 0
-      ? `1. STAGE 1 MUTATIONS ARE ALREADY VALIDATED & STAGED (${mutationsStagedCount} row mutation(s) ok=true) — DO NOT re-call query_tables_with_lookup or propose_table_mutations! Only call draft_emails now covering ALL evaluated recipients (including any missing_records shown in Step ${step - 1} above).`
-      : !hasObservedRows
-        ? '1. Step 1: Policy snippets are ALREADY in HYBRID RRF DOCUMENT CHUNKS above — do NOT waste a step on search_docs unless critical policy text is missing. Call query_tables_with_lookup ONCE with ALL affected tables inside `table_queries` (or `dependent_lookups`) so you immediately obtain live stock/unit numbers, recipient emails, and exact _row_id values for EVERY affected table in one shot. Use ONLY exact column names from WORKSPACE TABLE METADATA; when COMPACT 5-TURN MEMORY lists specific prior Keys referenced by the user, ALWAYS pass an explicit `in` / `equals` filter on the anchor table for those exact IDs so only target rows return.'
-        : '1. Live table rows are ALREADY in TOOL & POSTGRESQL OBSERVATIONS above — DO NOT call query_tables_with_lookup on previously observed tables; immediately call propose_table_mutations + draft_emails together in ONE step now!';
+    let stepGuidance;
+    if (mutationsStagedCount > 0) {
+      const mutSummary = (Array.isArray(stagedMutations) ? stagedMutations : [])
+        .map((m) => `${m.table_name}:${m.row_identifier}->${JSON.stringify(m.after || {})}`)
+        .join('; ');
+      const contactList = (Array.isArray(mutatedContacts) ? mutatedContacts : [])
+        .map((c) => `${c.row_identifier}=${c.contact_email}${c.contact_name ? `(${c.contact_name})` : ''}`)
+        .join(', ');
+      const emailGuidance = requestsEmail
+        ? `Call draft_emails now with exact verified emails${contactList ? ` [${contactList}]` : ''} or matching record_id, AND if any requested field/row was omitted from STAGED_MUTATIONS_SO_FAR, include propose_table_mutations for those missing fields.`
+        : 'Do NOT call draft_emails since no email was requested. If any requested field/row was omitted from STAGED_MUTATIONS_SO_FAR, call propose_table_mutations now; otherwise emit action="preview_ready".';
+      stepGuidance = `1. STAGED_MUTATIONS_SO_FAR (${mutationsStagedCount}): ${mutSummary || 'staged'}.\n${emailGuidance}`;
+    } else if (!hasObservedRows) {
+      stepGuidance =
+        '1. Step 1: Policy snippets are ALREADY in HYBRID RRF DOCUMENT CHUNKS above — do NOT waste a step on search_docs unless critical policy text is missing. Call query_tables_with_lookup ONCE with ALL affected tables inside `table_queries` (or `dependent_lookups`) so you immediately obtain live stock/unit numbers, recipient emails, and exact _row_id values for EVERY affected table in one shot. Use ONLY exact column names from WORKSPACE TABLE METADATA; when COMPACT 5-TURN MEMORY lists specific prior Keys referenced by the user, ALWAYS pass an explicit `in` / `equals` filter on the anchor table for those exact IDs so only target rows return.';
+    } else {
+      stepGuidance = requestsEmail
+        ? '1. Live table rows are ALREADY in TOOL & POSTGRESQL OBSERVATIONS above — DO NOT call query_tables_with_lookup on previously observed tables; immediately call propose_table_mutations + draft_emails together in ONE step now!'
+        : '1. Live table rows are ALREADY in TOOL & POSTGRESQL OBSERVATIONS above — immediately call propose_table_mutations for ALL requested columns and affected tables now!';
+    }
+    const emailRuleLine = requestsEmail
+      ? `\n   - When emailing buyers/customers/affected parties, call draft_emails using verified emails (or record_id), strictly keeping audience_scope="${routerResult?.target_audience_scope || 'primary_customers_only'}" so internal hub/staff emails are excluded unless explicitly requested.`
+      : '';
     return `REACT STEP ${step}/${maxSteps} (AGENTIC OPERATION MODE; CURRENT_DATE UTC: ${currentDateIso}):
 Audience Scope Required by Router: "${routerResult?.target_audience_scope || 'none'}"
 Expanded Search Hints: ${JSON.stringify(routerResult?.expanded_queries || [])}
 INSTRUCTIONS:
 ${stepGuidance}
-2. Emit BOTH "propose_table_mutations" AND "draft_emails" together inside "tool_calls": [...] in ONE step once you have the live rows:
-   - Pass explicit policy_rule_applied { target_table, numeric_column, min_reserve_threshold, citation_chunk_id } to propose_table_mutations.
+2. Emit ${requestsEmail ? 'BOTH "propose_table_mutations" AND "draft_emails" together inside "tool_calls"' : '"propose_table_mutations" inside "tool_calls"'} once you have the live rows:
+   - Pass policy_rule_applied { target_table, numeric_column, min_reserve_threshold, citation_chunk_id } ONLY when a numeric reserve/buffer policy applies (omit or set null otherwise).
    - Pre-filter secondary-table deductions so ONLY eligible rows keeping (before - deducted >= min_reserve_threshold) are deducted; DO NOT propose deductions that breach the reserve buffer unless explicitly waived by the user.
-   - Update ALL affected tables requested (e.g., both primary order/backorder status AND secondary stock/unit deduction).
-   - When emailing all buyers/customers/affected parties, call draft_emails covering ALL evaluated recipients (both fulfilled AND unfulfilled/held outcomes), strictly keeping audience_scope="${routerResult?.target_audience_scope || 'primary_customers_only'}" so internal hub/staff emails are excluded unless explicitly requested.
-3. NEVER emit action="preview_ready" before propose_table_mutations returns ok=true. Emit action="preview_ready" ONLY after Stage 1 mutations/emails are staged (or ask_socratic_clarification / action="socratic_pause" on genuine conflict).
+   - Update EVERY requested column on EVERY affected row (e.g., if asked to assign/reassign an entity to a target with a new status, update BOTH the assignment/unit column AND the status column, plus any requested credit_limit/stock/gap change on the target table).${emailRuleLine}
+3. NEVER emit action="preview_ready" before propose_table_mutations returns ok=true. Emit action="preview_ready" ONLY after Stage 1 mutations${requestsEmail ? '/emails' : ''} are staged (or ask_socratic_clarification / action="socratic_pause" on genuine conflict).
 ${schemaHint}`;
   }
 
+  const docCompletenessRule =
+    hasReferencedDoc && hasObservedRows
+      ? ' List EVERY matching item/product/record across ALL pages and sections of the referenced document that appears in the live table rows above — do not stop after the first few matches.'
+      : '';
+  const step1Guidance = hasObservedRows
+    ? 'Live rows are already in TOOL & POSTGRESQL OBSERVATIONS above; synthesize your answer now.'
+    : hasReferencedDoc
+      ? 'The referenced document\'s pages are ALREADY in HYBRID RRF DOCUMENT CHUNKS above — do NOT call search_docs; call query_tables_with_lookup immediately to inspect live table rows.'
+      : 'Inspect COMPACT 5-TURN MEMORY and HYBRID RRF CHUNKS already retrieved above. You MUST call query_tables_with_lookup BEFORE returning final_answer whenever verifying database rows, quantities, statuses, or cross-table comparisons.';
   return `REACT STEP ${step}/${maxSteps} (CROSS-SOURCE READ MODE — READ-ONLY; CURRENT_DATE UTC: ${currentDateIso}):
 Expanded Search Hints: ${JSON.stringify(routerResult?.expanded_queries || [])}
 INSTRUCTIONS:
-1. ${hasObservedRows ? 'Live rows are already in TOOL & POSTGRESQL OBSERVATIONS above; synthesize your answer now.' : 'Inspect COMPACT 5-TURN MEMORY and HYBRID RRF CHUNKS already retrieved above. If you need structured rows or cross-table comparison (Option B dependent_lookups + cross_table_comparisons), call query_tables_with_lookup (optionally paired with search_docs via "tool_calls").'}
-2. Once you have the exact PostgreSQL rows/comparisons, return action="final_answer" with a concise, factual answer in final_payload.answer, highlighted_row_ids, and verified citations. Never invent data or propose mutations.
+1. ${step1Guidance} NEVER invent status, tier, or category filters that the user did not explicitly request; when asked to list all/every matching item across a document and a table, pass filters: [] (unfiltered) with limit: 100.
+2. Once you have the exact PostgreSQL rows/comparisons, return action="final_answer" with all relevant details in final_payload.answer, matching IDs in highlighted_row_ids, and verified citations. When citing policy math (reserves, buffers, thresholds, or percentage adjustments), state the exact policy threshold figure from the document alongside the live value and computed result.${docCompletenessRule} Never invent data or propose mutations.
 ${schemaHint}`;
+}
+
+function stripInternalRowHelperKeys(row = {}) {
+  if (!row || typeof row !== 'object') return row;
+  const clean = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (k === '_row_id' || k === '_table_name' || k === 'table_name') continue;
+    clean[k] = v;
+  }
+  return clean;
 }
 
 function buildFinalReadResult({
@@ -207,57 +256,96 @@ function buildFinalReadResult({
     requestEntity
   );
 
-  const uniqueRows = [];
+  // Deduplicate all observed rows by (table_name, row_identifier) preserving observation order
+  const dedupedObsRows = [];
   const seenRowKeys = new Set();
   for (const r of context.observedRows) {
     const key = `${r.table_name}::${r.row_identifier}`.toLowerCase();
     if (!seenRowKeys.has(key)) {
       seenRowKeys.add(key);
-      uniqueRows.push(r.row);
+      dedupedObsRows.push(r);
     }
   }
 
-  const resolvedHighlighted =
-    Array.isArray(highlightedRowIds) && highlightedRowIds.length > 0
-      ? highlightedRowIds.map((id) => {
-          const cleanId = String(id ?? '').trim();
-          const matchedObs = context.observedRows.find(
-            (r) => String(r.row_identifier || '').trim().toLowerCase() === cleanId.toLowerCase()
-          );
-          return matchedObs
-            ? { table_name: matchedObs.table_name, row_identifier: matchedObs.row_identifier }
-            : { row_identifier: cleanId };
-        })
-      : context.observedRows.slice(0, 20).map((r) => ({
-          table_name: r.table_name,
-          row_identifier: r.row_identifier,
-        }));
-
-  // Ensure every verified table citation is also reflected in highlighted_rows
-  const hlKeySet = new Set(
-    resolvedHighlighted.map((h) => `${h.table_name || ''}::${h.row_identifier || ''}`.toLowerCase())
-  );
+  // Collect exact matched row identifiers from:
+  // 1) explicit highlighted_row_ids, 2) verified table citations, 3) row IDs/SKUs/names cited in final answer text
+  const explicitlyHighlightedIdSet = new Set();
+  for (const id of Array.isArray(highlightedRowIds) ? highlightedRowIds : []) {
+    const cleanId = String(id ?? '').trim().toLowerCase();
+    if (cleanId) explicitlyHighlightedIdSet.add(cleanId);
+  }
   for (const cit of verifiedCitations) {
     if (cit && typeof cit === 'object' && (cit.source_type === 'table' || cit.row_identifier)) {
-      const rid = String(cit.row_identifier || String(cit.locator || '').replace(/^row\s+/i, '')).trim();
-      const tbl = String(cit.source_name || cit.table_name || '').trim();
-      const matchedObs = context.observedRows.find(
-        (r) =>
-          String(r.row_identifier || '').trim().toLowerCase() === rid.toLowerCase() &&
-          (!tbl || String(r.table_name || '').trim().toLowerCase() === tbl.toLowerCase())
-      );
-      if (matchedObs) {
-        const key = `${matchedObs.table_name}::${matchedObs.row_identifier}`.toLowerCase();
-        if (!hlKeySet.has(key)) {
-          hlKeySet.add(key);
-          resolvedHighlighted.push({
-            table_name: matchedObs.table_name,
-            row_identifier: matchedObs.row_identifier,
-          });
+      const rid = String(cit.row_identifier || String(cit.locator || '').replace(/^row\s+/i, '')).trim().toLowerCase();
+      if (rid) explicitlyHighlightedIdSet.add(rid);
+    }
+  }
+
+  const answerLower = safeAnswer.toLowerCase();
+  const normalizedAnswerForMatch = safeAnswer.replace(/[\u2010-\u2015\u2212]/g, '-');
+  const answerMatchedObs = [];
+  const escapedTokenRx = (tok) =>
+    new RegExp(`(?<![a-z0-9-])${tok.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}(?![a-z0-9-])`, 'i');
+
+  for (const obs of dedupedObsRows) {
+    const ridLower = String(obs.row_identifier || '').trim().toLowerCase();
+    const isExplicit = ridLower && explicitlyHighlightedIdSet.has(ridLower);
+    let inAnswer = false;
+    if (!isExplicit && ridLower.length >= 3 && answerLower) {
+      inAnswer = escapedTokenRx(ridLower).test(normalizedAnswerForMatch);
+    }
+    if (!isExplicit && !inAnswer && obs.row && typeof obs.row === 'object' && answerLower) {
+      for (const [k, v] of Object.entries(obs.row)) {
+        if (typeof v !== 'string') continue;
+        const val = v.trim();
+        if (
+          val.length >= 4 &&
+          /(?:^id$|_id$|_code$|sku|order|account|invoice|unit|transfer|preorder|nurse|po_|product|item|name|company)/i.test(k) &&
+          escapedTokenRx(val).test(normalizedAnswerForMatch)
+        ) {
+          inAnswer = true;
+          break;
         }
       }
     }
+    if (isExplicit || inAnswer) {
+      answerMatchedObs.push(obs);
+    }
   }
+
+  // If no explicit subset was singled out in the answer or highlighted_row_ids, fall back to observed rows
+  const effectiveMatchedObs = answerMatchedObs.length > 0 ? answerMatchedObs : dedupedObsRows;
+
+  const matchedRowsByTable = {};
+  for (const obs of effectiveMatchedObs) {
+    const tName = String(obs.table_name || '').trim();
+    if (!tName) continue;
+    if (!matchedRowsByTable[tName]) matchedRowsByTable[tName] = [];
+    if (matchedRowsByTable[tName].length < 100) {
+      matchedRowsByTable[tName].push(stripInternalRowHelperKeys(obs.row));
+    }
+  }
+
+  const primaryRouterTable = String(routerResult?.primary_table || '').trim();
+  const tableNames = Object.keys(matchedRowsByTable);
+  const matchingPrimaryKey = primaryRouterTable
+    ? tableNames.find((k) => k.toLowerCase() === primaryRouterTable.toLowerCase())
+    : null;
+  const targetEntity =
+    matchingPrimaryKey ||
+    tableNames.sort((a, b) => matchedRowsByTable[b].length - matchedRowsByTable[a].length)[0] ||
+    primaryRouterTable ||
+    null;
+
+  const primaryRows = targetEntity && matchedRowsByTable[targetEntity]
+    ? matchedRowsByTable[targetEntity].slice(0, 100)
+    : effectiveMatchedObs.slice(0, 100).map((r) => stripInternalRowHelperKeys(r.row));
+
+  const resolvedHighlighted = effectiveMatchedObs.slice(0, 100).map((r) => ({
+    table_name: r.table_name,
+    row_identifier: r.row_identifier,
+    row_data: stripInternalRowHelperKeys(r.row),
+  }));
 
   const avgTokens =
     tokenReadings.length > 0
@@ -272,7 +360,9 @@ function buildFinalReadResult({
     answer: safeAnswer,
     category,
     missing_information: Array.isArray(missingInformation) ? missingInformation : [],
-    rows: requestEntity === 'customer' ? [] : uniqueRows.slice(0, 40),
+    target_entity: requestEntity === 'customer' ? undefined : targetEntity || undefined,
+    rows: requestEntity === 'customer' ? [] : primaryRows,
+    matched_rows_by_table: requestEntity === 'customer' ? undefined : matchedRowsByTable,
     highlighted_rows: requestEntity === 'customer' ? [] : resolvedHighlighted,
     matched_row_ids: resolvedHighlighted.map((h) => h.row_identifier).filter(Boolean),
     citations: verifiedCitations,
@@ -383,6 +473,29 @@ async function runBoundedReActLoop({
     Math.min(HARD_REACT_STEP_CEILING, Number(maxSteps) || MAX_REACT_STEPS)
   );
 
+  const prefetchedChunks = [...(routerResult?.prefetchedChunks || [])];
+  const referencedDocChunks = await fetchReferencedDocumentCoalescedChunks({
+    workspaceId: businessId,
+    prompt,
+    expandedQueries: routerResult?.expanded_queries || [],
+  }).catch(() => []);
+  const hasReferencedDoc = referencedDocChunks.length > 0;
+  const mergedInitialChunks = [];
+  const seenInitChunkIds = new Set();
+  for (const c of [...referencedDocChunks, ...prefetchedChunks]) {
+    if (!c) continue;
+    const cid = String(c.chunk_id || c.id || '').trim().toLowerCase();
+    if (cid && seenInitChunkIds.has(cid)) continue;
+    if (cid) seenInitChunkIds.add(cid);
+    mergedInitialChunks.push(c);
+  }
+
+  const promptRequestsEmail =
+    Boolean(routerResult?.requests_email) ||
+    /\b(?:email|mail|notify|message|alert|send\s+(?:an?\s+)?(?:email|notice|update))\b/i.test(
+      String(prompt || '')
+    );
+
   const context = {
     businessId,
     prompt,
@@ -391,15 +504,19 @@ async function runBoundedReActLoop({
     customerContext,
     targetAudienceScope: routerResult?.target_audience_scope || 'none',
     tables: routerResult?.tables || [],
-    observedChunks: [...(routerResult?.prefetchedChunks || [])],
+    observedChunks: mergedInitialChunks,
     observedRows: [],
     loadedTablesByName: new Map(),
     proposedMutations: [],
+    mutatedRowContacts: [],
     draftedEmails: [],
     socraticClarification: null,
   };
 
-  const toolDefinitions = getToolDefinitionsForEntity(normalizedEntity);
+  const toolDefinitions = getToolDefinitionsForEntity(normalizedEntity, {
+    intent: routerResult?.intent,
+    requestsEmail: promptRequestsEmail,
+  });
   const memoryTurns = routerResult?.memoryWindow?.turns || [];
   const observations = [];
   const tokenReadings = [];
@@ -426,7 +543,18 @@ async function runBoundedReActLoop({
       }
       return false;
     };
-    const activeTargetTableNames = Array.from(
+    const observedTableLowerSet =
+      routerResult?.intent === 'CROSS_SOURCE_READ' &&
+      context.observedRows.length > 0 &&
+      step > 1
+        ? new Set(
+            context.observedRows
+              .map((r) => String(r?.table_name || '').trim().toLowerCase())
+              .filter(Boolean)
+          )
+        : new Set();
+
+    const rawActiveTargetTableNames = Array.from(
       new Set([
         ...(Array.isArray(routerResult?.target_tables) ? routerResult.target_tables : []),
         ...(routerResult?.primary_table ? [routerResult.primary_table] : []),
@@ -435,7 +563,12 @@ async function runBoundedReActLoop({
           .filter(Boolean),
         ...memoryTurns.flatMap((m) => (Array.isArray(m?.touched_tables) ? m.touched_tables : [])),
       ])
-    );
+    ).filter((t) => !observedTableLowerSet.has(String(t || '').trim().toLowerCase()));
+    // Keep non-empty sentinel when all tables are observed so formatSerializedTables keeps compact mode instead of expanding idx < 3
+    const activeTargetTableNames =
+      observedTableLowerSet.size > 0 && rawActiveTargetTableNames.length === 0
+        ? ['__observed_tables_compacted__']
+        : rawActiveTargetTableNames;
 
     const stepToolDefinitions =
       routerResult?.intent === 'AGENTIC_OPERATION' &&
@@ -445,7 +578,18 @@ async function runBoundedReActLoop({
         ? toolDefinitions.filter((t) =>
             ['propose_table_mutations', 'draft_emails', 'ask_socratic_clarification'].includes(t.name)
           )
-        : toolDefinitions;
+        : routerResult?.intent === 'CROSS_SOURCE_READ' &&
+            hasReferencedDoc &&
+            context.observedRows.length === 0
+          ? toolDefinitions.filter((t) => t.name === 'query_tables_with_lookup')
+          : toolDefinitions;
+
+    const stepChunks = hasReferencedDoc
+      ? [
+          ...context.observedChunks.filter((c) => !c?.isReferencedDocument).slice(-2),
+          ...context.observedChunks.filter((c) => c?.isReferencedDocument).slice(0, 10),
+        ].slice(0, 12)
+      : context.observedChunks.slice(0, 6);
 
     const promptObj = buildCacheOrderedPrompt({
       entity: normalizedEntity,
@@ -453,7 +597,7 @@ async function runBoundedReActLoop({
       tables: context.tables,
       targetTableNames: activeTargetTableNames,
       memoryTurns,
-      rrfChunks: context.observedChunks.slice(0, 6),
+      rrfChunks: stepChunks,
       sqlObservations: observations,
       userPrompt: prompt,
       extraInstruction: buildStepInstruction({
@@ -463,7 +607,11 @@ async function runBoundedReActLoop({
         requestEntity: normalizedEntity,
         customerContext,
         hasObservedRows: context.observedRows.length > 0,
+        hasReferencedDoc,
         mutationsStagedCount: context.proposedMutations.length,
+        stagedMutations: context.proposedMutations,
+        mutatedContacts: context.mutatedRowContacts,
+        requestsEmail: promptRequestsEmail,
       }),
     });
 
@@ -475,12 +623,32 @@ async function runBoundedReActLoop({
         : 'fast';
     forceReasoningNextStep = false;
 
+    const isCrossReadWithDoc =
+      routerResult?.intent === 'CROSS_SOURCE_READ' && hasReferencedDoc;
+    const maxBudgetTokens =
+      stepTier === 'reasoning'
+        ? isCrossReadWithDoc
+          ? 6200
+          : hasReferencedDoc
+            ? 5200
+            : 4600
+        : 3900;
+    const stepMaxOutputTokens =
+      routerResult?.intent === 'AGENTIC_OPERATION'
+        ? step === 1
+          ? 900
+          : 1600
+        : stepTier === 'fast'
+          ? 700
+          : 1600;
+
     const { data: stepData, meta } = await invokeStructuredLLM({
       promptBlocks: promptObj.blocks,
       zodSchema: ReActStepSchema,
       modelTier: stepTier,
       stage: step === 1 ? 'react_step' : 'socratic_analysis',
-      maxInputTokens: 3800,
+      maxInputTokens: maxBudgetTokens,
+      maxTokens: stepMaxOutputTokens,
       priorityTokens,
       providerFn,
     });
@@ -619,6 +787,10 @@ async function runBoundedReActLoop({
     if (stepData.action === 'socratic_pause' && !context.socraticClarification) {
       if (step < dynamicMaxSteps || grantOneRecoveryStepIfAllowed()) {
         console.warn(`[ReAct Step ${step}] action="socratic_pause" emitted with empty tool_calls; retrying with reasoning tier.`);
+        const missingEmailNudge =
+          context.proposedMutations.length > 0 && promptRequestsEmail && context.draftedEmails.length === 0
+            ? `You already staged ${context.proposedMutations.length} valid mutation(s). Call draft_emails now using verified emails/record_ids in STAGED_MUTATIONS_SO_FAR.`
+            : 'You emitted action="socratic_pause" without calling ask_socratic_clarification. Either call propose_table_mutations + draft_emails now if policy rules are clear, OR call ask_socratic_clarification with concrete socratic_questions.';
         observations.push({
           step,
           thought: stepData.thought,
@@ -626,8 +798,7 @@ async function runBoundedReActLoop({
             {
               tool_name: 'react_controller',
               ok: false,
-              error:
-                'You emitted action="socratic_pause" without calling ask_socratic_clarification. Either call propose_table_mutations + draft_emails now if policy rules are clear, OR call ask_socratic_clarification with concrete socratic_questions.',
+              error: missingEmailNudge,
             },
           ],
         });
@@ -683,6 +854,32 @@ async function runBoundedReActLoop({
           },
         ],
       });
+      continue;
+    }
+
+    // Step-1 SQL Grounding Guard: prevent fast/fallback models from answering directly before querying SQL tables
+    if (
+      step === 1 &&
+      stepData.action === 'final_answer' &&
+      context.observedRows.length === 0 &&
+      context.tables.length > 0 &&
+      ['CROSS_SOURCE_READ', 'AGENTIC_OPERATION'].includes(routerResult?.intent) &&
+      step < dynamicMaxSteps
+    ) {
+      console.warn('[ReAct Step 1] Blocked premature final_answer before querying PostgreSQL tables; escalating to reasoning tier.');
+      observations.push({
+        step,
+        thought: stepData.thought,
+        results: [
+          {
+            tool_name: 'react_controller',
+            ok: false,
+            error:
+              'You returned action="final_answer" before calling query_tables_with_lookup. Call query_tables_with_lookup on the relevant workspace table(s) now before answering.',
+          },
+        ],
+      });
+      forceReasoningNextStep = true;
       continue;
     }
 
@@ -936,13 +1133,19 @@ async function runBoundedReActLoop({
         .filter(Boolean),
     ])
   );
+  const synthChunks = hasReferencedDoc
+    ? [
+        ...context.observedChunks.filter((c) => !c?.isReferencedDocument).slice(-2),
+        ...context.observedChunks.filter((c) => c?.isReferencedDocument).slice(0, 10),
+      ].slice(0, 12)
+    : context.observedChunks.slice(0, 6);
   const synthPromptObj = buildCacheOrderedPrompt({
     entity: normalizedEntity,
     toolDefinitions: null,
     tables: context.tables,
     targetTableNames: synthTargetTableNames,
     memoryTurns,
-    rrfChunks: context.observedChunks.slice(0, 6),
+    rrfChunks: synthChunks,
     sqlObservations: observations,
     userPrompt: prompt,
     extraInstruction: buildStepInstruction({
@@ -951,6 +1154,10 @@ async function runBoundedReActLoop({
       routerResult,
       requestEntity: normalizedEntity,
       customerContext,
+      hasReferencedDoc,
+      stagedMutations: context.proposedMutations,
+      mutatedContacts: context.mutatedRowContacts,
+      requestsEmail: promptRequestsEmail,
       forceSynthesis: true,
     }),
   });
@@ -960,7 +1167,8 @@ async function runBoundedReActLoop({
     zodSchema: ReActStepSchema,
     modelTier: 'reasoning',
     stage: 'socratic_analysis',
-    maxInputTokens: 3800,
+    maxInputTokens: hasReferencedDoc ? 6200 : 4600,
+    maxTokens: 1600,
     priorityTokens,
     providerFn,
   });

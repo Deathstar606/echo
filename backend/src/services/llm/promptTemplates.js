@@ -76,24 +76,54 @@ function formatSerializedTables(tables = [], targetTableNames = []) {
       .map((name) => String(name || '').trim().toLowerCase())
       .filter(Boolean)
   );
-  const serialized = tableList.map((t, idx) => {
+  const lines = [
+    `SCHEMA_RULE: ${SCHEMA_TRUTH_PRECEDENCE_RULE}`,
+    'NOTE: Column values listed (ex:[...]) are observed sample examples only, NOT exhaustive enums; any valid policy status or value may be written.',
+  ];
+  for (let idx = 0; idx < tableList.length; idx += 1) {
+    const t = tableList[idx];
     if (t && t.columns && !t.schema) {
-      return t;
+      lines.push(JSON.stringify(t));
+      continue;
     }
     const tNameLower = String(t?.tableName || t?.table || '').trim().toLowerCase();
     const isFull =
       targetSet.size > 0
         ? targetSet.has(tNameLower)
         : tableList.length <= 3 || idx < 3;
-    return serializeTableForPrompt(t, {
+    const desc = serializeTableForPrompt(t, {
       includeMutability: true,
       compact: !isFull,
     });
-  });
-  return JSON.stringify({
-    schema_rule: SCHEMA_TRUTH_PRECEDENCE_RULE,
-    tables: serialized,
-  });
+    if (desc.column_names) {
+      lines.push(
+        `TABLE ${desc.table} (rows=${desc.row_count ?? '?'}, pk=${desc.primary_key || 'id'}): cols=[${desc.column_names.join(', ')}]`
+      );
+    } else {
+      const colSpecs = (desc.columns || []).map((c) => {
+        const flags = [c.type || 'str', c.mutable ? 'rw' : 'ro'];
+        if (c.role) flags.push(c.role);
+        let suffix = '';
+        if (Array.isArray(c.values) && c.values.length > 0) {
+          suffix = `,ex:[${c.values.slice(0, 6).join('|')}]`;
+        } else if (Array.isArray(c.examples) && c.examples.length > 0) {
+          suffix = `,ex:[${c.examples.slice(0, 2).join('|')}]`;
+        } else if (Array.isArray(c.range)) {
+          suffix = `,range:[${c.range[0]}..${c.range[1]}]`;
+        }
+        return `${c.name}(${flags.join(',')}${suffix})`;
+      });
+      const metaBits = [
+        desc.row_count !== undefined ? `rows=${desc.row_count}` : '',
+        desc.primary_key ? `pk=${desc.primary_key}` : '',
+        desc.email_column ? `email=${desc.email_column}` : '',
+      ].filter(Boolean);
+      lines.push(
+        `TABLE ${desc.table} (${metaBits.join(', ')})${desc.summary ? ` - ${desc.summary.slice(0, 120)}` : ''}\n  cols: ${colSpecs.join(' ; ')}`
+      );
+    }
+  }
+  return lines.join('\n');
 }
 
 function formatMemoryItems(memoryTurns = []) {
@@ -120,21 +150,100 @@ function formatMemoryItems(memoryTurns = []) {
 
 function formatChunkItems(chunksLowestFirst = []) {
   if (!Array.isArray(chunksLowestFirst) || chunksLowestFirst.length === 0) return '';
-  const payload = chunksLowestFirst.map((c, idx) => ({
-    rank_from_top: chunksLowestFirst.length - idx,
-    chunk_id: c.chunk_id || c.id || `chunk-${idx + 1}`,
-    filename: c.filename || c.source_name || 'document',
-    locator: c.locator || `Page ${c.page_number || 1}`,
-    doc_type: c.doc_type || 'general',
-    breadcrumb: c.breadcrumb_header || undefined,
-    text: String(c.raw_text || c.text || '').slice(0, 750),
-  }));
-  return `HYBRID RRF DOCUMENT CHUNKS (ordered lowest-rank to highest-rank; Rank 1 at bottom):\n${JSON.stringify(payload)}`;
+  const blocks = chunksLowestFirst.map((c, idx) => {
+    const rank = chunksLowestFirst.length - idx;
+    const cid = c.chunk_id || c.id || `chunk-${idx + 1}`;
+    const fname = c.filename || c.source_name || 'document';
+    const loc = c.locator || `Page ${c.page_number || 1}`;
+    const maxLen = c.isReferencedDocument ? 2200 : 650;
+    const body = String(c.raw_text || c.text || '').slice(0, maxLen).trim();
+    return `[DocRank#${rank} id=${cid} file=${fname} loc="${loc}"${c.doc_type ? ` type=${c.doc_type}` : ''}]\n${body}`;
+  });
+  return `HYBRID RRF DOCUMENT CHUNKS (ordered lowest-rank to highest-rank; Rank #1 at bottom):\n${blocks.join('\n---\n')}`;
+}
+
+const SKIP_PIPE_PROSE_COLS = new Set([
+  'description', 'notes', 'comments', 'summary', 'product_url', 'image_url', 'images', 'url', 'full_text', 'raw_text',
+]);
+
+function formatRowsAsPipeTable(tableName, rows = [], totalCount = null, truncatedRows = 0) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return `TABLE ${tableName}: 0 rows matched.`;
+  }
+  const colOrder = [];
+  const seenCols = new Set();
+  const skipProse = rows.length > 6;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    for (const [k, v] of Object.entries(row)) {
+      if (v === null || v === undefined || seenCols.has(k)) continue;
+      if (skipProse && SKIP_PIPE_PROSE_COLS.has(k.toLowerCase())) continue;
+      seenCols.add(k);
+      colOrder.push(k);
+    }
+  }
+  if (colOrder.length === 0) {
+    return `TABLE ${tableName} (${rows.length} rows): ${JSON.stringify(rows)}`;
+  }
+  const formatCell = (val, colName) => {
+    if (val === null || val === undefined) return '';
+    const raw = typeof val === 'object' ? JSON.stringify(val) : String(val);
+    const clean = raw.replace(/[\r\n|]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const limit = /email/i.test(colName) ? 100 : 68;
+    return clean.length > limit ? `${clean.slice(0, limit - 3)}...` : clean;
+  };
+  const header = colOrder.join(' | ');
+  const bodyLines = rows.map((row) => colOrder.map((c) => formatCell(row?.[c], c)).join(' | '));
+  const countLabel =
+    totalCount !== null && totalCount !== undefined && Number(totalCount) !== rows.length
+      ? `${rows.length}/${totalCount} shown`
+      : `${rows.length} rows`;
+  const truncNote = truncatedRows > 0 ? ` (${truncatedRows} truncated by budget)` : '';
+  return `TABLE ${tableName} (${countLabel}${truncNote}):\n${header}\n${bodyLines.join('\n')}`;
 }
 
 function formatSqlObservationItems(observations = []) {
   if (!Array.isArray(observations) || observations.length === 0) return '';
-  return `TOOL & POSTGRESQL OBSERVATIONS:\n${JSON.stringify(observations)}`;
+  const parts = [];
+  for (const obs of observations) {
+    if (!obs || typeof obs !== 'object') {
+      parts.push(String(obs));
+      continue;
+    }
+    if (!Array.isArray(obs.results)) {
+      parts.push(JSON.stringify(obs));
+      continue;
+    }
+    const stepHeader = `[Step ${obs.step ?? '?'}]`;
+    const resultLines = [];
+    for (const r of obs.results) {
+      if (!r || typeof r !== 'object') continue;
+      if (r.tool_name === 'query_tables_with_lookup' && r.ok !== false) {
+        for (const qr of Array.isArray(r.query_results) ? r.query_results : []) {
+          resultLines.push(
+            formatRowsAsPipeTable(qr.table_name || 'table', qr.rows || [], qr.row_count, qr.truncated_rows || 0)
+          );
+        }
+        for (const lr of Array.isArray(r.lookup_results) ? r.lookup_results : []) {
+          resultLines.push(
+            formatRowsAsPipeTable(
+              `${lr.table_name || 'lookup'} (via ${lr.lookup_id || 'join'})`,
+              lr.rows || [],
+              lr.row_count,
+              lr.truncated_rows || 0
+            )
+          );
+        }
+        if (r.cross_table_evaluation) {
+          resultLines.push(`CROSS_TABLE_EVAL: ${JSON.stringify(r.cross_table_evaluation)}`);
+        }
+      } else {
+        resultLines.push(JSON.stringify(r));
+      }
+    }
+    parts.push(`${stepHeader}\n${resultLines.join('\n')}`);
+  }
+  return `TOOL & POSTGRESQL OBSERVATIONS:\n${parts.join('\n')}`;
 }
 
 /**
@@ -281,4 +390,6 @@ module.exports = {
   formatSerializedTables,
   formatMemoryItems,
   formatChunkItems,
+  formatSqlObservationItems,
+  formatRowsAsPipeTable,
 };

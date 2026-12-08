@@ -30,7 +30,13 @@ const IntentAndExpansionSchema = z.object({
   confidence: z.number().min(0).max(1),
   primary_table: z.string().nullable().optional(),
   target_tables: z.array(z.string()).optional().default([]),
-  expanded_queries: z.array(z.string().min(2)).min(1).max(3),
+  expanded_queries: z.preprocess(
+    (v) =>
+      Array.isArray(v)
+        ? v.filter((x) => typeof x === 'string' && x.trim().length >= 2).slice(0, 3)
+        : v,
+    z.array(z.string().min(2)).min(1).max(3)
+  ),
   doc_types: z.array(z.enum(DOC_TYPES)).nullable().optional(),
   requires_multi_table: z.boolean(),
   requests_email: z.boolean(),
@@ -116,8 +122,8 @@ const MutationItemSchema = z.object({
 });
 
 const PolicyRuleAppliedSchema = z.object({
-  target_table: z.string().min(1),
-  numeric_column: z.string().min(1),
+  target_table: z.string().min(1).nullable().optional(),
+  numeric_column: z.string().min(1).nullable().optional(),
   min_reserve_threshold: z.number().min(0).nullable().optional(),
   threshold_column: z.string().nullable().optional(),
   citation_chunk_id: z.string().nullable().optional(),

@@ -27,58 +27,67 @@ const { buildHighlightedRows } = require('../sheets/fastTableQueryService');
 const ALL_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'search_docs',
-    description: 'Hybrid RRF search over active workspace documents.',
+    description: 'Hybrid RRF search over workspace docs.',
     parameters: {
       query: 'string',
-      expanded_queries: 'string[] (opt)',
-      doc_types: "('policy'|'sop'|'manifest'|'faq'|'catalog'|'general')[] (opt)",
-      top_k: 'int <= 8 (opt)',
+      expanded_queries: 'string[]?',
+      doc_types: "('policy'|'sop'|'manifest'|'faq'|'catalog'|'general')[]?",
+      top_k: 'int<=8?',
     },
   },
   {
     name: 'query_tables_with_lookup',
-    description: 'SQL read queries, Option B anchor->lookup joins, and arithmetic comparisons.',
+    description: 'Query live SQL tables, Option B joins, & math comparisons.',
     parameters: {
-      table_queries: "[{ query_id: 'q_1', table_name: string, filters: [{ field: string, operator: 'equals'|'not_equals'|'contains'|'in'|'greater_than'|'greater_than_or_equal'|'less_than'|'less_than_or_equal'|'between', value: string }], filter_logic?: 'AND'|'OR', order_by?: [{ field: string, direction: 'asc'|'desc' }], limit?: number }]",
-      dependent_lookups: "[{ lookup_id: 'lookup_1', source_query_id: 'q_1', source_join_column: string, target_table: string, target_join_column: string, match_mode?: 'exact'|'case_insensitive'|'normalized_string' }] (opt)",
-      cross_table_comparisons: "[{ left_source: string, left_column: string, operator: '-'|'+'|'*'|'/', right_source: string, right_column: string, result_alias: string, threshold_filter?: { op: '<'|'<='|'>'|'>='|'=='|'!=', value?: number, column?: string } }] (opt)",
+      table_queries: "[{query_id:'q_1',table_name:str,filters:[{field,operator:'equals'|'not_equals'|'contains'|'in'|'greater_than'|'greater_than_or_equal'|'less_than'|'less_than_or_equal'|'between',value:str}],filter_logic?:'AND'|'OR',order_by?:[{field,direction}],limit?:int}]",
+      dependent_lookups: "[{lookup_id,source_query_id,source_join_column,target_table,target_join_column,match_mode?:'exact'|'case_insensitive'|'normalized_string'}]?",
+      cross_table_comparisons: "[{left_source,left_column,operator:'-'|'+'|'*'|'/',right_source,right_column,result_alias,threshold_filter?:{op,value?,column?}}]?",
     },
   },
   {
     name: 'propose_table_mutations',
-    description: 'Stage 1 ONLY: validate row updates against schema & policy reserve rules (no SQL write).',
+    description: 'Stage 1: validate row updates against schema & reserve policy (returns mutated_row_contacts).',
     parameters: {
-      mutations: "[{ table_name: string, operation: 'update', row_identifier: 'string (exact _row_id from observation)', updates: { [col]: newValue }, reason?: string }]",
-      policy_rule_applied: '{ target_table: string, numeric_column: string, min_reserve_threshold?: number, threshold_column?: string, citation_chunk_id?: string, waive_reserve?: boolean } (opt)',
+      mutations: "[{table_name:str,operation:'update',row_identifier:'exact _row_id',updates:{[col]:val},reason?:str}]",
+      policy_rule_applied: '{target_table,numeric_column,min_reserve_threshold?,threshold_column?,citation_chunk_id?,waive_reserve?}?',
     },
   },
   {
     name: 'draft_emails',
-    description: 'Stage 1 ONLY: draft audience-isolated emails from verified row recipient emails.',
+    description: 'Stage 1: draft audience-isolated emails using verified emails or record_id.',
     parameters: {
       audience_scope: "'primary_customers_only'|'internal_stakeholders_only'|'both_customers_and_internal'",
-      recipients: "[{ email: string, name?: string, record_id?: string, outcome_type: 'fulfilled'|'unfulfilled'|'notification'|'escalation', subject: string, body: string, applied_rule?: string }]",
+      recipients: "[{email:str,name?:str,record_id?:str,outcome_type:'fulfilled'|'unfulfilled'|'notification'|'escalation',subject:str,body:str,applied_rule?:str}]",
     },
   },
   {
     name: 'ask_socratic_clarification',
-    description: 'Pause and ask operator to resolve genuine policy ambiguity with options.',
+    description: 'Pause for operator confirmation on genuine policy conflict.',
     parameters: {
-      conflict_summary: 'string',
+      conflict_summary: 'str',
       affected_rows_count: 'int',
       conflicting_rows_count: 'int',
-      socratic_questions: '[{ question_id, question_text, options: [{ option_id, label, rule_interpretation }] }]',
-      citations: 'array (opt)',
+      socratic_questions: '[{question_id,question_text,options:[{option_id,label,rule_interpretation}]}]',
+      citations: 'array?',
     },
   },
 ]);
 
-function getToolDefinitionsForEntity(requestEntity = 'user') {
+function getToolDefinitionsForEntity(requestEntity = 'user', options = {}) {
   const normalized = String(requestEntity || 'user').trim().toLowerCase();
   if (normalized === 'customer') {
     return ALL_TOOL_DEFINITIONS.filter((t) =>
       ['search_docs', 'query_tables_with_lookup'].includes(t.name)
     );
+  }
+  const intent = String(options?.intent || '').trim().toUpperCase();
+  if (intent === 'CROSS_SOURCE_READ') {
+    return ALL_TOOL_DEFINITIONS.filter((t) =>
+      ['search_docs', 'query_tables_with_lookup'].includes(t.name)
+    );
+  }
+  if (intent === 'AGENTIC_OPERATION' && options?.requestsEmail === false) {
+    return ALL_TOOL_DEFINITIONS.filter((t) => t.name !== 'draft_emails');
   }
   return ALL_TOOL_DEFINITIONS;
 }
@@ -403,7 +412,9 @@ const READ_OP_ALIAS_MAP = {
   this_month: 'this_month',
 };
 
-function normalizeReadArgsForPlanner(rawArgs, tables = []) {
+function normalizeReadArgsForPlanner(rawArgs, tables = [], promptText = '') {
+  const promptLower = String(promptText || '').toLowerCase();
+  const isExhaustiveListingPrompt = /\b(?:all|every|list\s+all|show\s+all)\b/i.test(promptLower);
   const tableQueries = (rawArgs.table_queries || []).map((tq, idx) => {
     const matchedTable = (tables || []).find(
       (t) =>
@@ -412,6 +423,10 @@ function normalizeReadArgsForPlanner(rawArgs, tables = []) {
     );
     const rawFilters = tq.filters || [];
     const droppedInvalidFilters = [];
+    const droppedUnrequestedFilters = [];
+    const approxRowCount = Number(
+      matchedTable?.rowCount ?? matchedTable?.metadata?.row_count ?? 0
+    );
     const filters = rawFilters
       .filter((f) => {
         const opKey = String(f.operator || 'equals').trim().toLowerCase();
@@ -426,13 +441,36 @@ function normalizeReadArgsForPlanner(rawArgs, tables = []) {
             return false;
           }
         }
+        const colMatch = matchedTable?.schema ? findColumnDef(matchedTable.schema, f.field) : null;
         if (
           matchedTable?.schema &&
-          Number(matchedTable.rowCount || 0) <= 100 &&
-          !findColumnDef(matchedTable.schema, f.field)
+          approxRowCount <= 100 &&
+          !colMatch
         ) {
           droppedInvalidFilters.push(String(f.field));
           return false;
+        }
+        if (
+          isExhaustiveListingPrompt &&
+          matchedTable?.schema &&
+          approxRowCount <= 100 &&
+          colMatch?.colDef?.type === 'string' &&
+          ['equals', 'contains'].includes(op) &&
+          typeof f.value === 'string'
+        ) {
+          const valClean = f.value.trim().toLowerCase();
+          if (valClean.length >= 3 && !promptLower.includes(valClean)) {
+            const valTokens = valClean.split(/[^a-z0-9]+/).filter((w) => w.length >= 3);
+            const mentioned = valTokens.some(
+              (tok) =>
+                promptLower.includes(tok) ||
+                (tok.length >= 5 && promptLower.includes(tok.slice(0, 4)))
+            );
+            if (!mentioned) {
+              droppedUnrequestedFilters.push(`${f.field}="${f.value}"`);
+              return false;
+            }
+          }
         }
         return true;
       })
@@ -456,6 +494,11 @@ function normalizeReadArgsForPlanner(rawArgs, tables = []) {
     if (droppedInvalidFilters.length > 0) {
       console.warn(
         `[ReAct Filter Guard] Ignored unknown column(s) [${droppedInvalidFilters.join(', ')}] on small table "${matchedTable?.tableName}" (<=100 rows) to return live rows safely.`
+      );
+    }
+    if (droppedUnrequestedFilters.length > 0) {
+      console.warn(
+        `[ReAct Filter Guard] Dropped unrequested filter ${droppedUnrequestedFilters.join(', ')} on small table "${matchedTable?.tableName}" for exhaustive listing prompt.`
       );
     }
 
@@ -592,30 +635,47 @@ function normalizeReadArgsForPlanner(rawArgs, tables = []) {
     sourceAliasToId.set(String(dl.target_table).toLowerCase(), dl.lookup_id);
   }
 
-  const crossTableComparisons = (rawArgs.cross_table_comparisons || []).map((cmp, idx) => {
-    let tf = cmp.threshold_filter || undefined;
-    if (tf && typeof tf === 'object') {
-      const numVal =
-        tf.value !== null && tf.value !== undefined && tf.value !== ''
-          ? Number(tf.value)
-          : undefined;
-      tf = {
-        op: tf.op,
-        ...(Number.isFinite(numVal) ? { value: numVal } : {}),
-        ...(tf.column ? { column: tf.column } : {}),
-        ...(tf.source ? { source: sourceAliasToId.get(String(tf.source).trim().toLowerCase()) || tf.source } : {}),
+  const droppedComparisons = [];
+  const crossTableComparisons = (rawArgs.cross_table_comparisons || [])
+    .map((cmp, idx) => {
+      let tf = cmp.threshold_filter || undefined;
+      if (tf && typeof tf === 'object') {
+        const numVal =
+          typeof tf.value !== 'boolean' &&
+          tf.value !== null &&
+          tf.value !== undefined &&
+          tf.value !== ''
+            ? Number(tf.value)
+            : undefined;
+        tf = {
+          op: tf.op,
+          ...(Number.isFinite(numVal) ? { value: numVal } : {}),
+          ...(tf.column ? { column: tf.column } : {}),
+          ...(tf.source ? { source: sourceAliasToId.get(String(tf.source).trim().toLowerCase()) || tf.source } : {}),
+        };
+      }
+      const leftKey = String(cmp.left_source || '').trim().toLowerCase();
+      const rightKey = String(cmp.right_source || '').trim().toLowerCase();
+      const leftMapped = sourceAliasToId.get(leftKey);
+      const rightMapped = sourceAliasToId.get(rightKey);
+      if (!leftMapped || !rightMapped) {
+        droppedComparisons.push(`${cmp.left_source || '?'} vs ${cmp.right_source || '?'}`);
+        return null;
+      }
+      return {
+        ...cmp,
+        left_source: leftMapped,
+        right_source: rightMapped,
+        result_alias: cmp.result_alias || `comparison_${idx + 1}`,
+        threshold_filter: tf,
       };
-    }
-    const leftMapped = sourceAliasToId.get(String(cmp.left_source || '').trim().toLowerCase()) || cmp.left_source;
-    const rightMapped = sourceAliasToId.get(String(cmp.right_source || '').trim().toLowerCase()) || cmp.right_source;
-    return {
-      ...cmp,
-      left_source: leftMapped,
-      right_source: rightMapped,
-      result_alias: cmp.result_alias || `comparison_${idx + 1}`,
-      threshold_filter: tf,
-    };
-  });
+    })
+    .filter(Boolean);
+  if (droppedComparisons.length > 0) {
+    console.warn(
+      `[ReAct Comparison Guard] Dropped cross_table_comparison with unknown source(s): ${droppedComparisons.join('; ')}`
+    );
+  }
 
   return {
     table_queries: tableQueries,
@@ -819,25 +879,36 @@ function evaluateRelativeNumericValue(rawVal, colName, liveRow = null, colType =
   }
 
   if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+    if (typeof rawVal.expression === 'string' && rawVal.expression.trim()) {
+      return evaluateRelativeNumericValue(rawVal.expression, colName, liveRow, colType);
+    }
     if (rawVal.decrement !== undefined) {
       return applyNumericOperator(liveNum, '-', rawVal.decrement, colType);
     }
-    if (rawVal.subtract !== undefined) {
-      return applyNumericOperator(liveNum, '-', rawVal.subtract, colType);
+    if (rawVal.subtract !== undefined || rawVal.reduce_by !== undefined || rawVal.subtract_by !== undefined) {
+      const amt = rawVal.subtract ?? rawVal.reduce_by ?? rawVal.subtract_by;
+      return applyNumericOperator(liveNum, '-', amt, colType);
     }
-    if (rawVal.increment !== undefined) {
-      return applyNumericOperator(liveNum, '+', rawVal.increment, colType);
+    if (rawVal.increment !== undefined || rawVal.increase_by !== undefined) {
+      return applyNumericOperator(liveNum, '+', rawVal.increment ?? rawVal.increase_by, colType);
     }
     if (rawVal.add !== undefined) {
       return applyNumericOperator(liveNum, '+', rawVal.add, colType);
     }
+    if (rawVal.delta !== undefined && Number.isFinite(Number(rawVal.delta))) {
+      return applyNumericOperator(liveNum, '+', rawVal.delta, colType);
+    }
     if (rawVal.multiply !== undefined) {
       return applyNumericOperator(liveNum, '*', rawVal.multiply, colType);
     }
-    if (rawVal.op !== undefined && rawVal.value !== undefined) {
-      const opStr = String(rawVal.op).trim();
+    const rawOp = rawVal.op ?? rawVal.operation;
+    const rawAmt = rawVal.value ?? rawVal.amount;
+    if (rawOp !== undefined && rawAmt !== undefined) {
+      const opWord = String(rawOp).trim().toLowerCase();
+      const opMap = { add: '+', plus: '+', subtract: '-', minus: '-', multiply: '*', mul: '*', divide: '/', div: '/' };
+      const opStr = opMap[opWord] || String(rawOp).trim();
       if (['+', '-', '*', '/'].includes(opStr)) {
-        return applyNumericOperator(liveNum, opStr, rawVal.value, colType);
+        return applyNumericOperator(liveNum, opStr, rawAmt, colType);
       }
     }
     if (rawVal.value !== undefined && Number.isFinite(Number(rawVal.value))) {
@@ -1038,6 +1109,23 @@ function preprocessRawToolArgs(toolName, rawArgs) {
       expanded_queries: expanded,
     };
   }
+  if (toolName === 'propose_table_mutations') {
+    const pra = rawArgs.policy_rule_applied;
+    if (pra && typeof pra === 'object') {
+      const hasTarget = typeof pra.target_table === 'string' && pra.target_table.trim().length > 0;
+      const hasNumericCol =
+        typeof pra.numeric_column === 'string' && pra.numeric_column.trim().length > 0;
+      const hasThreshold =
+        pra.min_reserve_threshold !== null && pra.min_reserve_threshold !== undefined;
+      if ((!hasTarget || !hasNumericCol) && !hasThreshold) {
+        return {
+          ...rawArgs,
+          policy_rule_applied: null,
+        };
+      }
+    }
+    return rawArgs;
+  }
   if (toolName !== 'query_tables_with_lookup') {
     return rawArgs;
   }
@@ -1081,6 +1169,11 @@ function preprocessRawToolArgs(toolName, rawArgs) {
       const m = tf.trim().match(/^(<=|>=|==|!=|<|>)\s*(-?\d+(?:\.\d+)?)$/);
       if (m) return { op: m[1], value: Number(m[2]) };
       return undefined;
+    }
+    if (typeof tf === 'object' && typeof tf.value === 'boolean') {
+      const cleaned = { ...tf };
+      delete cleaned.value;
+      return cleaned.column ? cleaned : undefined;
     }
     return tf;
   };
@@ -1199,7 +1292,7 @@ async function executeToolCall(toolName, rawArgs, context) {
   // 2. query_tables_with_lookup (Option B)
   if (toolName === 'query_tables_with_lookup') {
     try {
-      const normalizedPlan = normalizeReadArgsForPlanner(args, context.tables);
+      const normalizedPlan = normalizeReadArgsForPlanner(args, context.tables, context.prompt);
       const validatedPlan = validateReadPlan(
         normalizedPlan,
         context.tables,
@@ -1224,7 +1317,7 @@ async function executeToolCall(toolName, rawArgs, context) {
         const exec = await executeReadQuery(context.businessId, tablePlan);
         const queryId = tablePlan.queryId || `q_${i + 1}`;
         const rawRows = Array.isArray(exec.rows) ? exec.rows : [];
-        const scopedRows =
+        let scopedRows =
           context.requestEntity === 'customer'
             ? filterRowsForCustomerContext(
                 rawRows,
@@ -1234,11 +1327,49 @@ async function executeToolCall(toolName, rawArgs, context) {
               )
             : rawRows;
 
+        let zeroRowFallbackUsed = false;
+        const hasFilters =
+          (Array.isArray(tablePlan.filters) && tablePlan.filters.length > 0) ||
+          (Array.isArray(tablePlan.calculationFilters) && tablePlan.calculationFilters.length > 0);
+        const approxRowCount = Number(
+          tablePlan.table?.rowCount ?? tablePlan.table?.metadata?.row_count ?? 0
+        );
+        if (
+          scopedRows.length === 0 &&
+          hasFilters &&
+          context.requestEntity !== 'customer' &&
+          approxRowCount <= 30
+        ) {
+          const unfilteredPlan = {
+            ...tablePlan,
+            filters: [],
+            calculationFilters: [],
+            limit: 30,
+          };
+          const fallbackExec = await executeReadQuery(context.businessId, unfilteredPlan).catch(
+            () => null
+          );
+          const fallbackRows = Array.isArray(fallbackExec?.rows) ? fallbackExec.rows : [];
+          if (fallbackRows.length > 0 && fallbackRows.length <= 30) {
+            scopedRows = fallbackRows;
+            zeroRowFallbackUsed = true;
+            console.info(
+              `[ReAct Zero-Row Fallback] Table "${tablePlan.table.tableName}" returned 0 rows for filter; returning ${fallbackRows.length} live rows for inspection.`
+            );
+          }
+        }
+
         const entry = {
           query_id: queryId,
           table_name: tablePlan.table.tableName,
           row_count: scopedRows.length,
           rows: scopedRows.slice(0, 35).map((r, rIdx) => compactRowForToolObservation(r, rIdx + 1, tablePlan.table.schema)),
+          ...(zeroRowFallbackUsed
+            ? {
+                zero_row_filter_fallback: true,
+                note: `Strict filter returned 0 rows; showing all ${scopedRows.length} live rows of ${tablePlan.table.tableName} so you can inspect exact column values.`,
+              }
+            : {}),
           ...(Object.keys(exec.summary || {}).length > 0 ? { summary: exec.summary } : {}),
         };
         queryResults.push(entry);
@@ -1346,11 +1477,13 @@ async function executeToolCall(toolName, rawArgs, context) {
           }))
         : null;
 
+      const hideRawTables =
+        Boolean(compactPairs) && !queryResults.some((q) => q.zero_row_filter_fallback);
       return {
         ok: true,
         tool_name: 'query_tables_with_lookup',
         // When cross_table_evaluation.pairs already carries every joined anchor+lookup row, keep query_results/lookup_results summary-only to save >50% prompt tokens
-        query_results: compactPairs
+        query_results: hideRawTables
           ? queryResults.map(({ query_id, table_name, row_count, summary }) => ({
               query_id,
               table_name,
@@ -1358,7 +1491,7 @@ async function executeToolCall(toolName, rawArgs, context) {
               ...(summary ? { summary } : {}),
             }))
           : queryResults,
-        lookup_results: compactPairs
+        lookup_results: hideRawTables
           ? lookupResults.map(({ lookup_id, table_name, row_count }) => ({
               lookup_id,
               table_name,
@@ -1539,17 +1672,70 @@ async function executeToolCall(toolName, rawArgs, context) {
         };
       }
 
-      context.proposedMutations = staged;
+      const mergedMap = new Map();
+      for (const prev of Array.isArray(context.proposedMutations) ? context.proposedMutations : []) {
+        const key = `${String(prev.table_name || '').toLowerCase()}::${String(prev.row_identifier || '').toLowerCase()}`;
+        mergedMap.set(key, {
+          ...prev,
+          before: { ...(prev.before || {}) },
+          after: { ...(prev.after || {}) },
+        });
+      }
+      for (const nextMut of staged) {
+        const key = `${String(nextMut.table_name || '').toLowerCase()}::${String(nextMut.row_identifier || '').toLowerCase()}`;
+        if (mergedMap.has(key)) {
+          const existing = mergedMap.get(key);
+          existing.before = { ...existing.before, ...nextMut.before };
+          existing.after = { ...existing.after, ...nextMut.after };
+          if (nextMut.reason) existing.reason = nextMut.reason;
+        } else {
+          mergedMap.set(key, nextMut);
+        }
+      }
+      const allStaged = Array.from(mergedMap.values());
+      context.proposedMutations = allStaged;
+
+      const mutatedRowContacts = [];
+      const seenContactKey = new Set();
+      for (const mut of allStaged) {
+        const tblEntry = context.loadedTablesByName.get(String(mut.table_name || '').toLowerCase());
+        if (!tblEntry) continue;
+        const emailCol =
+          tblEntry.columnRoles?.emailCol ||
+          Object.keys(tblEntry.schema?.columns || {}).find((c) => /email/i.test(c));
+        if (!emailCol) continue;
+        const rowMatch = findMatchingLiveRow(tblEntry.rows, tblEntry.schema, mut.row_identifier);
+        if (!rowMatch) continue;
+        const rawEmail = String(rowMatch.row?.[emailCol] ?? '').trim();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) continue;
+        const cKey = `${mut.table_name.toLowerCase()}::${mut.row_identifier.toLowerCase()}`;
+        if (seenContactKey.has(cKey)) continue;
+        seenContactKey.add(cKey);
+        const nameCol =
+          tblEntry.columnRoles?.customerNameCol ||
+          Object.keys(rowMatch.row || {}).find((k) =>
+            /(?:customer_name|buyer_name|account_manager|referring_physician|nurse_name|contact_name|^name$)/i.test(k)
+          );
+        mutatedRowContacts.push({
+          table_name: mut.table_name,
+          row_identifier: mut.row_identifier,
+          contact_email: rawEmail,
+          contact_name: nameCol ? String(rowMatch.row?.[nameCol] || '').trim() || undefined : undefined,
+        });
+      }
+      context.mutatedRowContacts = mutatedRowContacts;
+
       return {
         ok: true,
         tool_name: 'propose_table_mutations',
-        staged_count: staged.length,
-        mutations_preview: staged.map(({ table_name, row_identifier, before, after }) => ({
+        staged_count: allStaged.length,
+        mutations_preview: allStaged.map(({ table_name, row_identifier, before, after }) => ({
           table_name,
           row_identifier,
           before,
           after,
         })),
+        mutated_row_contacts: mutatedRowContacts,
       };
     } catch (err) {
       console.warn(`[ReAct Tool Error] propose_table_mutations:`, err?.message);
@@ -1590,20 +1776,41 @@ async function executeToolCall(toolName, rawArgs, context) {
       );
 
       const allowedByEmail = new Map();
+      const allowedByRecordId = new Map();
+      const allowedByName = new Map();
+      const ambiguousNames = new Set();
       for (const tbl of audienceTables) {
         const emailCol = tbl.columnRoles?.emailCol;
         if (!emailCol) continue;
+        const nameCol =
+          tbl.columnRoles?.customerNameCol ||
+          Object.keys(tbl.schema?.columns || {}).find((k) =>
+            /(?:customer_name|buyer_name|account_manager|referring_physician|nurse_name|contact_name|^name$)/i.test(k)
+          );
         tbl.rows.forEach((row, idx) => {
           const emailVal = String(row[emailCol] ?? '').trim();
           if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailVal)) return;
           const rid = resolveRowIdentifier(row, idx + 1, tbl.schema);
+          const entry = {
+            table_name: tbl.tableName,
+            email_col: emailCol,
+            row_identifier: rid,
+            email: emailVal,
+            name: nameCol ? String(row[nameCol] ?? '').trim() : '',
+          };
           if (!allowedByEmail.has(emailVal.toLowerCase())) {
-            allowedByEmail.set(emailVal.toLowerCase(), {
-              table_name: tbl.tableName,
-              email_col: emailCol,
-              row_identifier: rid,
-              email: emailVal,
-            });
+            allowedByEmail.set(emailVal.toLowerCase(), entry);
+          }
+          if (rid && !allowedByRecordId.has(String(rid).trim().toLowerCase())) {
+            allowedByRecordId.set(String(rid).trim().toLowerCase(), entry);
+          }
+          if (entry.name) {
+            const nameKey = entry.name.toLowerCase();
+            if (allowedByName.has(nameKey) && allowedByName.get(nameKey).email.toLowerCase() !== emailVal.toLowerCase()) {
+              ambiguousNames.add(nameKey);
+            } else {
+              allowedByName.set(nameKey, entry);
+            }
           }
         });
       }
@@ -1612,10 +1819,26 @@ async function executeToolCall(toolName, rawArgs, context) {
       const drafted = [];
       for (const rec of args.recipients) {
         const lowerEmail = String(rec.email || '').trim().toLowerCase();
-        const allowed = allowedByEmail.get(lowerEmail);
+        let allowed = allowedByEmail.get(lowerEmail);
+        if (!allowed && rec.record_id) {
+          const byId = allowedByRecordId.get(String(rec.record_id).trim().toLowerCase());
+          if (byId) {
+            console.info(`[ReAct draft_emails] Auto-resolved contact email for ${rec.record_id} -> ${byId.email}`);
+            allowed = byId;
+          }
+        }
+        if (!allowed && rec.name) {
+          const nameKey = String(rec.name).trim().toLowerCase();
+          if (!ambiguousNames.has(nameKey) && allowedByName.has(nameKey)) {
+            const byName = allowedByName.get(nameKey);
+            console.info(`[ReAct draft_emails] Auto-resolved contact email by name "${rec.name}" -> ${byName.email}`);
+            allowed = byName;
+          }
+        }
         if (!allowed) {
           blockedEmails.push({
             email: rec.email,
+            record_id: rec.record_id || undefined,
             reason:
               effectiveAudienceScope === 'primary_customers_only'
                 ? 'Blocked: address is not in the primary external customer/buyer recipient directory (internal stakeholder emails excluded).'
@@ -1625,10 +1848,10 @@ async function executeToolCall(toolName, rawArgs, context) {
         }
         drafted.push({
           recipient_email: allowed.email,
-          customer_identifier: rec.name
-            ? rec.record_id
-              ? `${rec.name} (${rec.record_id})`
-              : rec.name
+          customer_identifier: rec.name || allowed.name
+            ? rec.record_id || allowed.row_identifier
+              ? `${rec.name || allowed.name} (${rec.record_id || allowed.row_identifier})`
+              : rec.name || allowed.name
             : rec.record_id || allowed.row_identifier,
           subject: rec.subject.slice(0, 255),
           body: rec.body,
@@ -1645,6 +1868,18 @@ async function executeToolCall(toolName, rawArgs, context) {
       }
 
       if (drafted.length === 0) {
+        const mutatedHints = [];
+        for (const mut of Array.isArray(context.proposedMutations) ? context.proposedMutations : []) {
+          const match = allowedByRecordId.get(String(mut.row_identifier || '').trim().toLowerCase());
+          if (match) {
+            mutatedHints.push({
+              record_id: mut.row_identifier,
+              table_name: match.table_name,
+              email: match.email,
+              name: match.name || undefined,
+            });
+          }
+        }
         console.warn(
           '[ReAct Tool Error] draft_emails NO_ALLOWED_RECIPIENTS_MATCHED:',
           JSON.stringify({
@@ -1658,6 +1893,7 @@ async function executeToolCall(toolName, rawArgs, context) {
           tool_name: 'draft_emails',
           error: 'NO_ALLOWED_RECIPIENTS_MATCHED',
           blocked: blockedEmails,
+          allowed_mutated_contacts: mutatedHints,
           allowed_recipients_hint: [...allowedByEmail.values()].slice(0, 12).map((a) => ({
             email: a.email,
             record_id: a.row_identifier,

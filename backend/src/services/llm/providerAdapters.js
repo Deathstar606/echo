@@ -83,7 +83,7 @@ function extractAssistantText(choice) {
     }
   }
 
-  const reasoningContent = choice?.message?.reasoning_content;
+  const reasoningContent = choice?.message?.reasoning_content || choice?.message?.reasoning;
   if (typeof reasoningContent === 'string' && reasoningContent.trim().length > 0) {
     const strippedReasoning = reasoningContent
       .replace(/<think>[\s\S]*?<\/think>/gi, '')
@@ -657,9 +657,15 @@ class ModelHealthRegistry {
     entry.lastError = String(message || 'Transient upstream error').slice(0, 240);
   }
 
-  markAuthOrConfigFailure(key, status, message) {
+  markAuthOrConfigFailure(key, status, message, cooldownMs = null) {
     const entry = this._ensure(key);
-    entry.cooldownUntil = Date.now() + (status === 410 ? 1800000 : 300000);
+    const ms =
+      Number.isFinite(Number(cooldownMs)) && Number(cooldownMs) > 0
+        ? Number(cooldownMs)
+        : status === 410
+          ? 1800000
+          : 300000;
+    entry.cooldownUntil = Date.now() + ms;
     entry.consecutiveFailures += 1;
     entry.totalRequests += 1;
     entry.totalFailures += 1;

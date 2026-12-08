@@ -2336,8 +2336,12 @@ ${JSON.stringify(rowsArr)}`;
                 String(r._row_id).toLowerCase() === String(pMut.row_identifier).toLowerCase()
             );
             if (!pRow) continue;
+            const effectivePrimaryRow = {
+              ...pRow,
+              ...(pMut.after && typeof pMut.after === 'object' ? pMut.after : {}),
+            };
             const pVals = new Set(
-              Object.values(pRow)
+              Object.values(effectivePrimaryRow)
                 .filter((v) => typeof v === 'string' && v.trim().length >= 3)
                 .map((v) => v.trim().toLowerCase())
             );

@@ -99,16 +99,16 @@ function getTierWaterfall(tier = 'fast') {
           buildGroqCandidate(env.groqReasoningModel, 3072, 22000),
           // Cap backup model output tokens <= 850 to fit Groq's 1000 OTPM free-tier bucket
           buildGroqCandidate(env.groqReasoningBackupModel, 850, 18000),
-          buildCloudflareCandidate(env.cloudflareReasoningModel, 4096, 25000),
-          buildGeminiCandidate(3072, 25000),
+          buildCloudflareCandidate(env.cloudflareReasoningModel, 4096, 28000),
+          buildGeminiCandidate(3072, 18000),
         ]
       : [
           buildGroqCandidate(env.groqFastModel, 1536, 12000),
           // Promote ultra-fast reasoning backup (separate TPM bucket, capped <= 850 OTPM) and Cloudflare reasoning
           // ahead of lightweight Cloudflare fast models to avoid empty tool_calls on routing/ReAct.
           buildGroqCandidate(env.groqReasoningBackupModel, 850, 16000),
-          buildCloudflareCandidate(env.cloudflareReasoningModel, 4096, 25000),
-          buildCloudflareCandidate(env.cloudflareFastModel, 1536, 18000),
+          buildCloudflareCandidate(env.cloudflareReasoningModel, 4096, 28000),
+          buildCloudflareCandidate(env.cloudflareFastModel, 1536, 22000),
           buildGroqCandidate(env.groqReasoningModel, 3072, 20000),
           buildGeminiCandidate(1536, 18000),
         ];
@@ -153,7 +153,7 @@ async function executeCandidateCall(candidate, params) {
 
   const effectiveMaxTokens =
     Number.isFinite(Number(params.maxTokens)) && Number(params.maxTokens) > 0
-      ? Math.round(Number(params.maxTokens))
+      ? Math.min(Math.round(Number(params.maxTokens)), candidate.defaultMaxTokens)
       : candidate.defaultMaxTokens;
   const effectiveTimeoutMs =
     Number.isFinite(Number(params.timeoutMs)) && Number(params.timeoutMs) > 0
@@ -200,6 +200,10 @@ function isDailyQuotaExhaustedError(err) {
 
 function parseRetryAfterFromMessage(msg = '') {
   const s = String(msg || '');
+  const minSecMatch = s.match(/try again in\s+(\d+)m\s*(\d+(?:\.\d+)?)s\b/i);
+  if (minSecMatch) {
+    return Math.ceil((Number(minSecMatch[1]) * 60 + Number(minSecMatch[2])) * 1000);
+  }
   const secMatch = s.match(/try again in\s+(\d+(?:\.\d+)?)\s*s\b/i);
   if (secMatch) {
     return Math.ceil(Number(secMatch[1]) * 1000);
@@ -215,7 +219,17 @@ function recordCandidateFailure(key, err) {
   const status = err?.upstreamStatus;
   const code = err?.code;
   if (isDailyQuotaExhaustedError(err)) {
-    modelHealthRegistry.markAuthOrConfigFailure(key, status || 429, err?.message);
+    const parsedWait = parseRetryAfterFromMessage(err?.message);
+    const cooldownMs =
+      parsedWait && parsedWait > 0
+        ? Math.min(30 * 60 * 1000, parsedWait + 5000)
+        : 30 * 60 * 1000;
+    modelHealthRegistry.markAuthOrConfigFailure(
+      key,
+      status || 429,
+      err?.message,
+      cooldownMs
+    );
     return;
   }
   if (status === 429 || code === 'RATE_LIMITED') {
@@ -323,9 +337,19 @@ async function invokeLLM({
 
   const attemptedCandidates = [];
   const transientTpmCandidates = [];
+  const transientTimeoutCandidates = [];
   let lastError = null;
 
-  const tryExecuteAndRecord = async (candidate, attemptIndex) => {
+  const isTransientTimeoutOr5xx = (err) => {
+    const code = String(err?.code || '').toUpperCase();
+    const status = Number(err?.upstreamStatus || 0);
+    if (isDailyQuotaExhaustedError(err) || status === 401 || status === 403 || status === 400) {
+      return false;
+    }
+    return code === 'LLM_TIMEOUT' || (status >= 500 && status < 600);
+  };
+
+  const tryExecuteAndRecord = async (candidate, attemptIndex, overrideTimeoutMs = null) => {
     const callStart = Date.now();
     const response = await executeCandidateCall(candidate, {
       systemPrompt,
@@ -334,7 +358,7 @@ async function invokeLLM({
       jsonSchema,
       temperature,
       maxTokens,
-      timeoutMs,
+      timeoutMs: overrideTimeoutMs || timeoutMs,
       thinkingBudget,
       schemaHint,
     });
@@ -429,6 +453,9 @@ async function invokeLLM({
           transientTpmCandidates.push({ candidate, waitMs, index: i });
         }
       }
+      if (isTransientTimeoutOr5xx(err)) {
+        transientTimeoutCandidates.push({ candidate, tierDowngraded: false, priority: i });
+      }
       const reason = String(err?.code || err?.upstreamStatus || err?.message || 'error');
       attemptedCandidates.push({
         key: candidate.key,
@@ -443,13 +470,16 @@ async function invokeLLM({
     }
   }
 
-  // Up to 2 bounded live TPM-backoff retries when daily-quota providers are exhausted
-  // and Groq's header waitMs was shorter than the subsequent body reset wait (e.g., 40.7s ITPM).
+  // Up to 4 bounded live TPM-backoff retries (total wait <= 90s) when daily-quota providers are exhausted
+  // and Groq's 8K TPM bucket needs a rolling reset before servicing the request.
   if (!adapterOverrides && transientTpmCandidates.length > 0) {
     transientTpmCandidates.sort((a, b) => a.waitMs - b.waitMs);
     let candidateEntry = transientTpmCandidates[0];
-    for (let retryHop = 1; retryHop <= 2; retryHop += 1) {
-      const sleepMs = Math.min(45000, Math.max(3000, candidateEntry.waitMs + 1000));
+    let totalBackoffWaitMs = 0;
+    for (let retryHop = 1; retryHop <= 4; retryHop += 1) {
+      const sleepMs = Math.min(35000, Math.max(3000, candidateEntry.waitMs + 1000));
+      if (totalBackoffWaitMs + sleepMs > 90000) break;
+      totalBackoffWaitMs += sleepMs;
       console.warn(
         `[LLMGateway][TPM-Backoff#${retryHop}] op=${operationName} waiting ${sleepMs}ms before retrying ${candidateEntry.candidate.key}`
       );
@@ -469,7 +499,7 @@ async function invokeLLM({
             parseRetryAfterFromMessage(retryErr?.message) || 0,
             Number(retryErr?.retryAfterMs) || 0
           ) || 0;
-        if (retryHop < 2) {
+        if (retryHop < 4) {
           const altEntry = transientTpmCandidates.find(
             (t) => t.candidate.key !== candidateEntry.candidate.key
           );
@@ -480,7 +510,7 @@ async function invokeLLM({
             nextWaitMs <= 45000
           ) {
             candidateEntry =
-              altEntry && altEntry.waitMs < nextWaitMs
+              altEntry && altEntry.waitMs < nextWaitMs && retryHop === 1
                 ? altEntry
                 : { candidate: candidateEntry.candidate, waitMs: nextWaitMs };
             continue;
@@ -491,6 +521,202 @@ async function invokeLLM({
           }
         }
         break;
+      }
+    }
+  }
+
+  // Retry reasoning/primary transient timeout / 5xx candidates ONCE with 38s timeout BEFORE downgrading to tiny fast models
+  const retriedTimeoutKeys = new Set();
+  if (!adapterOverrides && transientTimeoutCandidates.length > 0) {
+    transientTimeoutCandidates.sort((a, b) => a.priority - b.priority);
+    const chosen = transientTimeoutCandidates[0];
+    retriedTimeoutKeys.add(chosen.candidate.key);
+    const extendedTimeoutMs = Math.max(Number(timeoutMs) || 0, 38000);
+    console.warn(
+      `[LLMGateway][TimeoutRetry#1] op=${operationName} retrying ${chosen.candidate.key} with ${extendedTimeoutMs}ms timeout`
+    );
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    try {
+      const retryResult = await tryExecuteAndRecord(
+        chosen.candidate,
+        orderedCandidates.length + 1,
+        extendedTimeoutMs
+      );
+      return {
+        ...retryResult,
+        fallbackUsed: true,
+        ...(chosen.tierDowngraded ? { tierDowngraded: true } : {}),
+      };
+    } catch (timeoutRetryErr) {
+      lastError = timeoutRetryErr;
+      recordCandidateFailure(chosen.candidate.key, timeoutRetryErr);
+      attemptedCandidates.push({
+        key: `${chosen.candidate.key}:timeoutRetry1`,
+        status: 'failed',
+        reason: String(timeoutRetryErr?.message || 'timeout retry failed').slice(0, 180),
+      });
+    }
+  }
+
+  // Cross-tier lower-model fallback: if all reasoning candidates are exhausted/cooling,
+  // fall back automatically to fast/lower-tier models not yet tried so workflows complete.
+  if (!adapterOverrides && normalizedTier === 'reasoning') {
+    const attemptedKeySet = new Set(orderedCandidates.map((c) => c.key));
+    const lowerPool = getTierWaterfall('fast').filter(
+      (c) => !attemptedKeySet.has(c.key) && !excludeSet.has(c.key)
+    );
+    if (lowerPool.length > 0) {
+      const checkNow = Date.now();
+      const lowerAvailable = lowerPool.filter((c) => modelHealthRegistry.isAvailable(c.key));
+      const lowerCooling = lowerPool.filter((c) => !modelHealthRegistry.isAvailable(c.key));
+      const lowerShortCool = lowerCooling.filter(
+        (c) => modelHealthRegistry.getCooldownUntil(c.key) <= checkNow + 120000
+      );
+      const orderedLower =
+        lowerAvailable.length > 0 || lowerShortCool.length > 0
+          ? [
+              ...lowerAvailable,
+              ...[...lowerShortCool].sort(
+                (a, b) =>
+                  modelHealthRegistry.getCooldownUntil(a.key) -
+                  modelHealthRegistry.getCooldownUntil(b.key)
+              ),
+            ]
+          : [...lowerCooling].sort(
+              (a, b) =>
+                modelHealthRegistry.getCooldownUntil(a.key) -
+                modelHealthRegistry.getCooldownUntil(b.key)
+            );
+
+      const lowerTpmCandidates = [];
+      const lowerTimeoutCandidates = [];
+      for (let j = 0; j < orderedLower.length; j += 1) {
+        const lowerCandidate = orderedLower[j];
+        console.warn(
+          `[LLMGateway][TierDowngrade] op=${operationName} tier=reasoning->fast trying=${lowerCandidate.key}`
+        );
+        try {
+          const downgradedResult = await tryExecuteAndRecord(
+            lowerCandidate,
+            orderedCandidates.length + j
+          );
+          return {
+            ...downgradedResult,
+            fallbackUsed: true,
+            tierDowngraded: true,
+          };
+        } catch (lowerErr) {
+          lastError = lowerErr;
+          recordCandidateFailure(lowerCandidate.key, lowerErr);
+          if (
+            !isDailyQuotaExhaustedError(lowerErr) &&
+            (lowerErr?.upstreamStatus === 429 || lowerErr?.code === 'RATE_LIMITED')
+          ) {
+            const msgWaitMs = parseRetryAfterFromMessage(lowerErr?.message) || 0;
+            const headerWaitMs = Number(lowerErr?.retryAfterMs) || 0;
+            const waitMs = Math.max(msgWaitMs, headerWaitMs) || 8000;
+            if (Number.isFinite(waitMs) && waitMs <= 42000) {
+              lowerTpmCandidates.push({ candidate: lowerCandidate, waitMs });
+            }
+          }
+          if (isTransientTimeoutOr5xx(lowerErr) && !retriedTimeoutKeys.has(lowerCandidate.key)) {
+            lowerTimeoutCandidates.push({
+              candidate: lowerCandidate,
+              tierDowngraded: true,
+              priority: orderedCandidates.length + j,
+            });
+          }
+          attemptedCandidates.push({
+            key: lowerCandidate.key,
+            status: 'failed',
+            reason: String(lowerErr?.message || lowerErr?.code || 'error').slice(0, 180),
+          });
+        }
+      }
+
+      const recoverablePool = [...lowerTpmCandidates, ...transientTpmCandidates].filter(
+        (entry) => Number.isFinite(entry?.waitMs) && entry.waitMs <= 42000
+      );
+      if (recoverablePool.length > 0) {
+        recoverablePool.sort((a, b) => a.waitMs - b.waitMs);
+        let entry = recoverablePool[0];
+        for (let downHop = 1; downHop <= 2; downHop += 1) {
+          const remainingCooldown = Math.max(
+            0,
+            modelHealthRegistry.getCooldownUntil(entry.candidate.key) - Date.now()
+          );
+          const rawWait = remainingCooldown > 0 ? Math.min(entry.waitMs, remainingCooldown) : entry.waitMs;
+          const sleepMs = Math.min(35000, Math.max(2500, rawWait + 1000));
+          console.warn(
+            `[LLMGateway][TierDowngrade][TPM-Backoff#${downHop}] op=${operationName} waiting ${sleepMs}ms before retrying ${entry.candidate.key}`
+          );
+          await new Promise((resolve) => setTimeout(resolve, sleepMs));
+          try {
+            const retriedResult = await tryExecuteAndRecord(
+              entry.candidate,
+              orderedCandidates.length + orderedLower.length + downHop - 1
+            );
+            return {
+              ...retriedResult,
+              fallbackUsed: true,
+              tierDowngraded: true,
+            };
+          } catch (retryLowerErr) {
+            lastError = retryLowerErr;
+            recordCandidateFailure(entry.candidate.key, retryLowerErr);
+            attemptedCandidates.push({
+              key: `${entry.candidate.key}:retry${downHop}`,
+              status: 'failed',
+              reason: String(retryLowerErr?.message || 'retry failed').slice(0, 180),
+            });
+            const nextWaitMs =
+              Math.max(
+                parseRetryAfterFromMessage(retryLowerErr?.message) || 0,
+                Number(retryLowerErr?.retryAfterMs) || 0
+              ) || 0;
+            if (
+              downHop < 2 &&
+              !isDailyQuotaExhaustedError(retryLowerErr) &&
+              (retryLowerErr?.upstreamStatus === 429 || retryLowerErr?.code === 'RATE_LIMITED') &&
+              nextWaitMs > 0 &&
+              nextWaitMs <= 42000
+            ) {
+              entry = { candidate: entry.candidate, waitMs: nextWaitMs };
+              continue;
+            }
+            break;
+          }
+        }
+      }
+
+      if (lowerTimeoutCandidates.length > 0) {
+        lowerTimeoutCandidates.sort((a, b) => a.priority - b.priority);
+        const chosenLower = lowerTimeoutCandidates[0];
+        const extendedLowerTimeoutMs = Math.max(Number(timeoutMs) || 0, 38000);
+        console.warn(
+          `[LLMGateway][TierDowngrade][TimeoutRetry#1] op=${operationName} retrying ${chosenLower.candidate.key} with ${extendedLowerTimeoutMs}ms timeout`
+        );
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        try {
+          const retryLowerResult = await tryExecuteAndRecord(
+            chosenLower.candidate,
+            orderedCandidates.length + orderedLower.length + 1,
+            extendedLowerTimeoutMs
+          );
+          return {
+            ...retryLowerResult,
+            fallbackUsed: true,
+            tierDowngraded: true,
+          };
+        } catch (lowerTimeoutErr) {
+          lastError = lowerTimeoutErr;
+          recordCandidateFailure(chosenLower.candidate.key, lowerTimeoutErr);
+          attemptedCandidates.push({
+            key: `${chosenLower.candidate.key}:timeoutRetry1`,
+            status: 'failed',
+            reason: String(lowerTimeoutErr?.message || 'timeout retry failed').slice(0, 180),
+          });
+        }
       }
     }
   }

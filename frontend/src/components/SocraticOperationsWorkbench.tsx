@@ -86,11 +86,6 @@ export default function SocraticOperationsWorkbench({
     >
       {/* Compact Header */}
       <div className="copilot-header b2b-chat-header nlm-panel-header">
-        <div className="copilot-title" style={{ minWidth: 0 }}>
-          <Sparkles size={15} color="var(--primary-indigo-text)" style={{ flexShrink: 0 }} />
-          <span style={{ lineHeight: 1.25 }}>B2B Operations Copilot</span>
-        </div>
-
         <div
           style={{
             display: "flex",

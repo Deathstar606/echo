@@ -866,7 +866,7 @@ export default function TopHeader() {
           )}
         </div>
 
-        {/* Right Cluster: Customer Inquiry Drawer Trigger & User Account */}
+        {/* Right Cluster: Customer Inquiry Trigger & Rightmost Account Picture */}
         <div className="header-right-cluster">
           {effectiveUser && location.pathname.startsWith('/company') && (
             <button
@@ -896,6 +896,8 @@ export default function TopHeader() {
               <button
                 type="button"
                 className="user-menu-btn"
+                aria-label={`${effectiveUser.name} account menu`}
+                title={effectiveUser.name}
                 onClick={() => {
                   setShowWsDropdown(false);
                   setShowUserDropdown((prev) => !prev);
@@ -903,8 +905,8 @@ export default function TopHeader() {
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: '8px',
-                  padding: '4px 12px 4px 6px',
+                  justifyContent: 'center',
+                  padding: '3px',
                   borderRadius: '999px',
                   backgroundColor: 'var(--bg-card)',
                   border: '1px solid var(--border-warm)',
@@ -919,8 +921,8 @@ export default function TopHeader() {
                     referrerPolicy="no-referrer"
                     className="user-menu-avatar"
                     style={{
-                      width: 28,
-                      height: 28,
+                      width: 30,
+                      height: 30,
                       borderRadius: '50%',
                       objectFit: 'cover',
                       border: '1.5px solid #10b981',
@@ -931,8 +933,8 @@ export default function TopHeader() {
                   <div
                     className="user-menu-avatar"
                     style={{
-                      width: 28,
-                      height: 28,
+                      width: 30,
+                      height: 30,
                       borderRadius: '50%',
                       backgroundColor: 'var(--primary-indigo)',
                       color: '#ffffff',
@@ -947,56 +949,6 @@ export default function TopHeader() {
                     {userInitials}
                   </div>
                 )}
-                <div
-                  className="user-menu-text"
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'flex-start',
-                    textAlign: 'left',
-                    lineHeight: 1.15,
-                    minWidth: 0,
-                  }}
-                >
-                  <span className="user-menu-name" style={{ fontSize: '12.5px', fontWeight: 700, color: 'var(--text-primary)' }}>
-                    {effectiveUser.name}
-                  </span>
-                  <span
-                    className="user-menu-subtext"
-                    style={{
-                      fontSize: '10px',
-                      color: effectiveGoogleConnected ? '#059669' : '#64748b',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                      fontWeight: 600,
-                    }}
-                  >
-                    <span
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: '50%',
-                        backgroundColor: effectiveGoogleConnected ? '#10b981' : '#94a3b8',
-                        flexShrink: 0,
-                      }}
-                    />
-                    {effectiveGoogleConnected
-                      ? 'Google Connected'
-                      : isDemoUser
-                        ? 'Demo Mode (No Gmail)'
-                        : 'Email Signed In'}
-                  </span>
-                </div>
-                <ChevronDown
-                  size={13}
-                  color="var(--text-muted)"
-                  style={{
-                    flexShrink: 0,
-                    transform: showUserDropdown ? 'rotate(180deg)' : 'rotate(0deg)',
-                    transition: 'transform 0.18s ease',
-                  }}
-                />
               </button>
 
               <AnimatePresence>

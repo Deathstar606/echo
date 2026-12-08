@@ -501,9 +501,20 @@ function isDocumentHeading(line) {
     value.length <= 140 &&
     /[A-Za-z]/.test(value) &&
     !/[.!?]$/.test(value) &&
+    !/^[+\-*•|]/.test(value) &&
+    !/\/$/.test(value) &&
+    !/^[A-Z0-9]+(?:[-_/][A-Z0-9]+)+(?:\s*\(\d+\))?$/.test(value) &&
     (value === value.toUpperCase() || /^appendix\b/i.test(value))
   ) {
-    return { depth: 1, title: value };
+    const longAlphaWords = value.match(/[A-Za-z]{3,}/g) || [];
+    if (
+      longAlphaWords.length >= 2 ||
+      /^(?:APPENDIX|SUMMARY|OVERVIEW|NOTES|REFERENCES|GLOSSARY|PREAMBLE|DISCLAIMER)\b/i.test(
+        value
+      )
+    ) {
+      return { depth: 1, title: value };
+    }
   }
   return null;
 }
@@ -646,7 +657,18 @@ function chunkDocumentPages(pages, { docId, businessId, filename, docType = null
 
     for (const sec of pageSections) {
       const last = allSections[allSections.length - 1];
+      const startsExplicitHeading = /^(?:#{1,6}\s+|\d+(?:\.\d+)*[.)]\s+)/.test(
+        String(sec.text || '').trim()
+      );
       if (last && last.title === sec.title) {
+        last.text = `${last.text}\n${sec.text}`;
+      } else if (
+        last &&
+        !startsExplicitHeading &&
+        last.page_number === sec.page_number &&
+        estimateWordCount(sec.text) < 20 &&
+        estimateWordCount(last.text) < 220
+      ) {
         last.text = `${last.text}\n${sec.text}`;
       } else {
         allSections.push(sec);

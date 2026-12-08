@@ -578,12 +578,15 @@ export interface ConversationalPayload {
   message: string;
   citations: Citation[];
   answer?: string;
+  target_entity?: string;
+  matched_row_ids?: string[];
   highlighted_rows?: Array<{
     table_name: string;
     row_identifier: string;
     row_data: DynamicSheetRow;
   }>;
-  rows?: Array<DynamicSheetRow & { table_name: string }>;
+  rows?: Array<DynamicSheetRow & { table_name?: string }>;
+  matched_rows_by_table?: Record<string, DynamicSheetRow[]>;
 }
 
 export interface RoutedSheetInstruction {
@@ -596,6 +599,7 @@ export interface RoutedSheetInstruction {
   count?: number;
   rows?: DynamicSheetRow[];
   matched_ids?: string[];
+  matched_rows_by_table?: Record<string, DynamicSheetRow[]>;
   highlighted_rows?: Array<{
     table_name: string;
     row_identifier: string;

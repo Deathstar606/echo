@@ -266,14 +266,16 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
   let trimmed = false;
   let measured = measureBlocks(workingBlocks);
 
-  // Stage 1: Drop lowest-ranked RRF chunks first, keeping at least top 2.
-  // Because cache-ordered prompts place RRF chunks lowest-rank -> highest-rank, index 0 is lowest-ranked.
+  // Stage 1: Drop lowest-ranked non-referenced RRF chunks first, keeping at least top 2.
+  // Preserve explicitly referenced full-document coalesced chunks whenever present.
   if (measured.estimatedTokens > limit) {
     const chunkBlock = workingBlocks.find((b) => b.kind === 'rrf_chunks' && !b.protected);
     if (chunkBlock && Array.isArray(chunkBlock.items)) {
       let droppedChunks = 0;
       while (measured.estimatedTokens > limit && chunkBlock.items.length > 2) {
-        chunkBlock.items.shift();
+        const dropIdx = chunkBlock.items.findIndex((c) => !c?.isReferencedDocument);
+        if (dropIdx === -1) break;
+        chunkBlock.items.splice(dropIdx, 1);
         droppedChunks += 1;
         trimmed = true;
         measured = measureBlocks(workingBlocks);
@@ -281,19 +283,20 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
       if (droppedChunks > 0) {
         trimLog.push(`Dropped ${droppedChunks} lowest-ranked RRF chunk(s), kept ${chunkBlock.items.length}`);
       }
-      // If still over budget, trim verbose excerpt characters from remaining chunks without removing metadata
+      // If still over budget, trim excerpt length while giving referenced documents wider minimum floor
       if (measured.estimatedTokens > limit && chunkBlock.items.length > 0) {
         chunkBlock.items = chunkBlock.items.map((c) => {
           const next = { ...c };
-          if (typeof next.raw_text === 'string') {
-            next.raw_text = next.raw_text.slice(0, 420);
-          } else if (typeof next.text === 'string') {
-            next.text = next.text.slice(0, 420);
+          const maxLen = next.isReferencedDocument ? 1600 : 420;
+          if (typeof next.raw_text === 'string' && next.raw_text.length > maxLen) {
+            next.raw_text = next.raw_text.slice(0, maxLen);
+          } else if (typeof next.text === 'string' && next.text.length > maxLen) {
+            next.text = next.text.slice(0, maxLen);
           }
           return next;
         });
         trimmed = true;
-        trimLog.push('Compacted remaining RRF chunk text to <=420 chars');
+        trimLog.push('Compacted remaining RRF chunk text');
         measured = measureBlocks(workingBlocks);
       }
     }
@@ -356,15 +359,16 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
             if (chunkBlock && Array.isArray(chunkBlock.items) && chunkBlock.items.length > 0) {
               chunkBlock.items = chunkBlock.items.map((c) => {
                 const next = { ...c };
-                if (typeof next.raw_text === 'string') {
-                  next.raw_text = next.raw_text.slice(0, 180);
-                } else if (typeof next.text === 'string') {
-                  next.text = next.text.slice(0, 180);
+                const capLen = next.isReferencedDocument ? 1200 : 180;
+                if (typeof next.raw_text === 'string' && next.raw_text.length > capLen) {
+                  next.raw_text = next.raw_text.slice(0, capLen);
+                } else if (typeof next.text === 'string' && next.text.length > capLen) {
+                  next.text = next.text.slice(0, capLen);
                 }
                 return next;
               });
               trimmed = true;
-              trimLog.push('Applied tight 180-char excerpt cap on top RRF chunks');
+              trimLog.push('Applied excerpt cap on top RRF chunks');
               measured = measureBlocks(workingBlocks);
             }
           };
@@ -372,6 +376,8 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
           const caps = [
             { cap: null, strip: true, shrinkChunksFirst: false },
             { cap: null, strip: true, shrinkChunksFirst: true },
+            { cap: 40, strip: true, shrinkChunksFirst: false },
+            { cap: 30, strip: true, shrinkChunksFirst: false },
             { cap: 24, strip: true, shrinkChunksFirst: false },
             { cap: 16, strip: true, shrinkChunksFirst: false },
             { cap: 10, strip: true, shrinkChunksFirst: false },
@@ -404,7 +410,7 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
           }
 
           if (measured.estimatedTokens > limit && sqlBlock.items.length === 1) {
-            // Preserve a valid per-table JSON summary (<= 3 priority rows per table) instead of mid-JSON string slicing
+            // Drop up to <=3 priority rows per table structurally before ever slicing text
             sqlBlock.items = sqlBlock.items.map((item) =>
               compactSqlObservationItem(item, 3, true, priorityTokens)
             );
@@ -413,17 +419,12 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
             measured = measureBlocks(workingBlocks);
 
             if (measured.estimatedTokens > limit) {
-              const renderedSql = renderBlockText(sqlBlock);
-              const otherTokens = measured.estimatedTokens - estimateTokens(renderedSql);
-              const availableSqlChars = Math.max(400, Math.floor((limit - otherTokens) * 3.2));
-              if (renderedSql.length > availableSqlChars) {
-                sqlBlock.items = undefined;
-                sqlBlock.render = undefined;
-                sqlBlock.content = `${renderedSql.slice(0, availableSqlChars)}...[sql_compacted]`;
-                trimmed = true;
-                trimLog.push('Applied final hard cap on oversized sql_rows observation to enforce <= maxInputTokens');
-                measured = measureBlocks(workingBlocks);
-              }
+              sqlBlock.items = sqlBlock.items.map((item) =>
+                compactSqlObservationItem(item, 2, true, priorityTokens)
+              );
+              trimmed = true;
+              trimLog.push('Applied strict <=2 row summary per table');
+              measured = measureBlocks(workingBlocks);
             }
           }
         }
@@ -457,15 +458,16 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
     if (chunkBlock && Array.isArray(chunkBlock.items) && chunkBlock.items.length > 0) {
       chunkBlock.items = chunkBlock.items.map((c) => {
         const next = { ...c };
-        if (typeof next.raw_text === 'string') {
-          next.raw_text = next.raw_text.slice(0, 180);
-        } else if (typeof next.text === 'string') {
-          next.text = next.text.slice(0, 180);
+        const capLen = next.isReferencedDocument ? 1000 : 180;
+        if (typeof next.raw_text === 'string' && next.raw_text.length > capLen) {
+          next.raw_text = next.raw_text.slice(0, capLen);
+        } else if (typeof next.text === 'string' && next.text.length > capLen) {
+          next.text = next.text.slice(0, capLen);
         }
         return next;
       });
       trimmed = true;
-      trimLog.push('Applied tight 180-char excerpt cap on top RRF chunks');
+      trimLog.push('Applied final excerpt cap on RRF chunks');
       measured = measureBlocks(workingBlocks);
     }
   }

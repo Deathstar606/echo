@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { motion, AnimatePresence } from "framer-motion";
+import {
+  motion,
+  AnimatePresence,
+  useScroll,
+  useTransform,
+  useSpring,
+} from "framer-motion";
 import {
   Building2,
   KeyRound,
@@ -13,17 +19,13 @@ import {
   Mail,
   Lock,
   User,
-  FileSpreadsheet,
-  FileText,
-  GitBranch,
-  Play,
   PlayCircle,
   Layers,
-  Cloud,
   Code2,
   Globe,
   ExternalLink,
   Check,
+  X,
 } from "lucide-react";
 import {
   getActiveWorkspaceId,
@@ -61,63 +63,6 @@ const DEVELOPER_INFO = {
   portfolioUrl: "https://deathstar606.github.io/PortFolio/",
 };
 
-const CORE_CAPABILITIES = [
-  {
-    id: "inquiry-triage",
-    title: "Customer Inquiry Studio",
-    tag: "Support & Gmail",
-    description:
-      "Manage Gmail threads and customer tickets with policy-grounded AI reply drafts.",
-    icon: Mail,
-    accentClass: "is-indigo",
-  },
-  {
-    id: "sheet-copilot",
-    title: "Natural-Language Sheets",
-    tag: "Data Copilot",
-    description:
-      "Filter rows and stage updates in plain English with live table highlighting.",
-    icon: FileSpreadsheet,
-    accentClass: "is-blue",
-  },
-  {
-    id: "cross-doc-rag",
-    title: "Cross-Document RAG",
-    tag: "Provenance",
-    description:
-      "Cross-reference PDFs, Docs, and tables with clickable source citations.",
-    icon: FileText,
-    accentClass: "is-teal",
-  },
-  {
-    id: "socratic-gate",
-    title: "Socratic Resolution Gate",
-    tag: "Governance",
-    description:
-      "Pauses for human clarification whenever rules conflict or scope is unclear.",
-    icon: GitBranch,
-    accentClass: "is-amber",
-  },
-  {
-    id: "stage-preview",
-    title: "Stage 1 Diff Previews",
-    tag: "Safe Writes",
-    description:
-      "Inspect Before/After table diffs and email drafts before atomic execution.",
-    icon: ShieldCheck,
-    accentClass: "is-emerald",
-  },
-  {
-    id: "google-bulk",
-    title: "Google Workspace Sync",
-    tag: "Integrations",
-    description:
-      "Import Google Sheets and Docs via OAuth and run targeted campaigns.",
-    icon: Cloud,
-    accentClass: "is-violet",
-  },
-];
-
 const WORKFLOW_STEPS = [
   {
     step: "01",
@@ -141,12 +86,6 @@ const WORKFLOW_STEPS = [
     title: "Approve & Execute",
     description: "Commit verified updates and send emails with audit trails.",
   },
-];
-
-const HERO_PILLARS = [
-  { value: "Stage 1 -> Stage 2", label: "Preview diffs before commit" },
-  { value: "5-Turn Memory", label: "Context-aware table queries" },
-  { value: "Full Provenance", label: "Row & document citations" },
 ];
 
 function extractYouTubeEmbedUrl(rawUrl) {
@@ -186,12 +125,30 @@ const fadeUpVariant = {
 export default function LandingPage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const heroSectionRef = useRef(null);
   const authSectionRef = useRef(null);
   const emailFieldRef = useRef(null);
 
   const [activeWsId, setActiveWsId] = useState(getActiveWorkspaceId());
   const [activeWsName, setActiveWsName] = useState(getActiveWorkspaceName());
   const [currentUser, setCurrentUserState] = useState(getLoggedInUser());
+  const [showWalkthroughModal, setShowWalkthroughModal] = useState(false);
+
+  const { scrollYProgress: heroScrollProgress } = useScroll({
+    target: heroSectionRef,
+    offset: ["start start", "end start"],
+  });
+  const smoothHeroScroll = useSpring(heroScrollProgress, {
+    stiffness: 110,
+    damping: 22,
+    mass: 0.35,
+  });
+  const prismRotateX = useTransform(smoothHeroScroll, [0, 1], [18, -22]);
+  const prismRotateY = useTransform(smoothHeroScroll, [0, 1], [-24, 26]);
+  const prismRotateZ = useTransform(smoothHeroScroll, [0, 1], [-6, 12]);
+  const prismTranslateY = useTransform(smoothHeroScroll, [0, 1], [0, -34]);
+  const ringScale = useTransform(smoothHeroScroll, [0, 1], [1, 1.12]);
+  const ringOpacity = useTransform(smoothHeroScroll, [0, 0.85, 1], [0.9, 0.55, 0.25]);
 
   const [authMode, setAuthMode] = useState("login"); // 'login' | 'register'
   const [emailInput, setEmailInput] = useState("");
@@ -391,9 +348,39 @@ export default function LandingPage() {
         {/* =================================================================
             SECTION 1: HERO & INTEGRATED WORKSPACE SIGN-IN
             ================================================================= */}
-        <section id="hero" className="landing-hero-section">
+        <section id="hero" ref={heroSectionRef} className="landing-hero-section">
+          {/* Minimal Scroll-Based 3D Prism Stage */}
+          <div className="hero-3d-stage" aria-hidden="true">
+            <motion.div
+              className="hero-3d-orbit-ring"
+              style={{
+                scale: ringScale,
+                opacity: ringOpacity,
+                rotateX: prismRotateX,
+                rotateY: prismRotateY,
+              }}
+            />
+            <motion.div
+              className="hero-3d-cube"
+              style={{
+                rotateX: prismRotateX,
+                rotateY: prismRotateY,
+                rotateZ: prismRotateZ,
+                y: prismTranslateY,
+              }}
+            >
+              <span className="hero-3d-face is-front" />
+              <span className="hero-3d-face is-back" />
+              <span className="hero-3d-face is-right" />
+              <span className="hero-3d-face is-left" />
+              <span className="hero-3d-face is-top" />
+              <span className="hero-3d-face is-bottom" />
+              <span className="hero-3d-core" />
+            </motion.div>
+          </div>
+
           <div className="landing-hero-grid">
-            {/* Left Column: Editorial Hero Copy & Proof Pillars */}
+            {/* Left Column: Editorial Hero Copy */}
             <motion.div
               className="landing-hero-copy"
               initial="hidden"
@@ -460,26 +447,21 @@ export default function LandingPage() {
                       </>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    className="btn-primary-indigo"
-                    onClick={() => navigate("/company")}
-                    style={{
-                      padding: "6px 14px",
-                      fontSize: "12px",
-                      borderRadius: "999px",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <span>Continue to Studio</span>
-                    <ArrowRight size={13} />
-                  </button>
                 </motion.div>
               )}
 
-              {/* Hero CTAs */}
+              {/* Hero CTAs (Continue to Workspace / Try Now + Walkthrough always on one line) */}
               <div className="landing-hero-actions">
-                {!currentUser?.id && (
+                {currentUser?.id ? (
+                  <button
+                    type="button"
+                    className="btn-primary-indigo landing-cta-primary"
+                    onClick={() => navigate("/company")}
+                  >
+                    <span>Continue to Workspace</span>
+                    <ArrowRight size={15} />
+                  </button>
+                ) : (
                   <button
                     type="button"
                     className="btn-primary-indigo landing-cta-primary"
@@ -489,7 +471,7 @@ export default function LandingPage() {
                     {isDemoLoading ? (
                       <>
                         <Loader2 size={15} className="animate-spin" />
-                        <span>Opening Demo Workspace...</span>
+                        <span>Opening Demo...</span>
                       </>
                     ) : (
                       <>
@@ -503,21 +485,11 @@ export default function LandingPage() {
                 <button
                   type="button"
                   className="btn-warm-outlined landing-cta-secondary"
-                  onClick={() => scrollToSection("tutorial")}
+                  onClick={() => setShowWalkthroughModal(true)}
                 >
                   <PlayCircle size={16} color="var(--primary-indigo)" />
                   <span>Walkthrough</span>
                 </button>
-              </div>
-
-              {/* Trust & Architecture Highlights */}
-              <div className="landing-proof-metrics">
-                {HERO_PILLARS.map((item) => (
-                  <div key={item.value} className="landing-proof-item">
-                    <div className="landing-proof-value">{item.value}</div>
-                    <div className="landing-proof-label">{item.label}</div>
-                  </div>
-                ))}
               </div>
             </motion.div>
 
@@ -846,61 +818,7 @@ export default function LandingPage() {
         </section>
 
         {/* =================================================================
-            SECTION 2: CORE FUNCTIONALITIES
-            ================================================================= */}
-        <section id="capabilities" className="landing-section">
-          <motion.div
-            className="landing-section-header"
-            initial="hidden"
-            whileInView="visible"
-            viewport={{ once: true, amount: 0.25 }}
-            variants={fadeUpVariant}
-          >
-            <h2 className="landing-section-title">
-              Built for verified B2B execution
-            </h2>
-            <p className="landing-section-subtitle">
-              Grounded answers, policy citations, and human-approved updates in
-              one workspace.
-            </p>
-          </motion.div>
-
-          <div className="landing-capabilities-grid">
-            {CORE_CAPABILITIES.map((feature, index) => {
-              const IconComponent = feature.icon;
-              return (
-                <motion.article
-                  key={feature.id}
-                  className="landing-capability-card"
-                  initial="hidden"
-                  whileInView="visible"
-                  viewport={{ once: true, amount: 0.15 }}
-                  variants={fadeUpVariant}
-                  custom={index * 0.5}
-                  whileHover={{ y: -4, transition: { duration: 0.18 } }}
-                >
-                  <div className="landing-capability-top">
-                    <div
-                      className={`landing-capability-icon ${feature.accentClass}`}
-                    >
-                      <IconComponent size={19} />
-                    </div>
-                    <span className="landing-capability-tag">
-                      {feature.tag}
-                    </span>
-                  </div>
-                  <h3 className="landing-capability-title">{feature.title}</h3>
-                  <p className="landing-capability-desc">
-                    {feature.description}
-                  </p>
-                </motion.article>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* =================================================================
-            SECTION 3: 4-STEP PIPELINE
+            SECTION 2: WORKFLOW (4-STEP PIPELINE)
             ================================================================= */}
         <section id="workflow" className="landing-section">
           <motion.div
@@ -945,113 +863,6 @@ export default function LandingPage() {
                   <p className="landing-pipeline-desc">{item.description}</p>
                 </motion.div>
               ))}
-            </div>
-          </motion.div>
-        </section>
-
-        {/* =================================================================
-            SECTION 4: VIDEO WALKTHROUGH
-            ================================================================= */}
-        <section id="tutorial" className="landing-section">
-          <motion.div
-            className="landing-tutorial-card"
-            initial="hidden"
-            whileInView="visible"
-            viewport={{ once: true, amount: 0.15 }}
-            variants={fadeUpVariant}
-          >
-            <div className="landing-tutorial-grid">
-              {/* Left: Video Player */}
-              <div className="landing-tutorial-stage-wrap">
-                {embedUrl ? (
-                  <div className="landing-video-frame">
-                    <iframe
-                      src={embedUrl}
-                      title="Echo B2B Assistant Product Walkthrough"
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                      allowFullScreen
-                    />
-                  </div>
-                ) : (
-                  <div className="landing-video-placeholder">
-                    <div
-                      className="landing-video-grid-overlay"
-                      aria-hidden="true"
-                    />
-                    <div className="landing-video-topbar">
-                      <span className="landing-video-dot is-red" />
-                      <span className="landing-video-dot is-amber" />
-                      <span className="landing-video-dot is-green" />
-                      <span className="landing-video-url-bar">
-                        youtube.com / echo-b2b-assistant-walkthrough
-                      </span>
-                    </div>
-
-                    <div className="landing-video-center">
-                      <motion.div
-                        className="landing-video-play-ring"
-                        animate={{ scale: [1, 1.07, 1] }}
-                        transition={{
-                          duration: 2.6,
-                          repeat: Infinity,
-                          ease: "easeInOut",
-                        }}
-                      >
-                        <div className="landing-video-play-circle">
-                          <Play
-                            size={24}
-                            fill="#ffffff"
-                            color="#ffffff"
-                            style={{ marginLeft: 3 }}
-                          />
-                        </div>
-                      </motion.div>
-
-                      <div className="landing-video-placeholder-title">
-                        Product Walkthrough
-                      </div>
-                      <p className="landing-video-placeholder-caption">
-                        Guided video walkthrough of Echo B2B Assistant.
-                      </p>
-
-                      <div className="landing-youtube-link-pill">
-                        <PlayCircle size={14} color="#dc2626" />
-                        <span>YouTube Walkthrough</span>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Right: Walkthrough Overview */}
-              <div className="landing-tutorial-details">
-                <span className="landing-section-eyebrow">WALKTHROUGH</span>
-                <h2 className="landing-tutorial-heading">
-                  See multi-source triage live
-                </h2>
-                <p className="landing-tutorial-copy">
-                  Quick tour of workspace setup, natural-language sheet queries,
-                  policy citations, and Stage 1 diff previews.
-                </p>
-
-                <div className="landing-tutorial-cta-row">
-                  <a
-                    href={YOUTUBE_TUTORIAL_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn-primary-indigo"
-                    style={{
-                      textDecoration: "none",
-                      padding: "9px 16px",
-                      fontSize: "13px",
-                    }}
-                  >
-                    <PlayCircle size={15} />
-                    <span>Watch on YouTube</span>
-                    <ExternalLink size={13} />
-                  </a>
-                </div>
-              </div>
             </div>
           </motion.div>
         </section>
@@ -1104,14 +915,6 @@ export default function LandingPage() {
                 <li>
                   <button
                     type="button"
-                    onClick={() => scrollToSection("capabilities")}
-                  >
-                    Capabilities
-                  </button>
-                </li>
-                <li>
-                  <button
-                    type="button"
                     onClick={() => scrollToSection("workflow")}
                   >
                     Workflow
@@ -1120,7 +923,7 @@ export default function LandingPage() {
                 <li>
                   <button
                     type="button"
-                    onClick={() => scrollToSection("tutorial")}
+                    onClick={() => setShowWalkthroughModal(true)}
                   >
                     Walkthrough
                   </button>
@@ -1209,6 +1012,100 @@ export default function LandingPage() {
           </div>
         </div>
       </footer>
+
+      {/* Walkthrough Video Modal */}
+      <AnimatePresence>
+        {showWalkthroughModal && (
+          <motion.div
+            className="modal-backdrop"
+            style={{ zIndex: 1120 }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            onClick={() => setShowWalkthroughModal(false)}
+          >
+            <motion.div
+              className="modal-card liquid-glass-modal"
+              style={{
+                maxWidth: "740px",
+                width: "94vw",
+                padding: "18px",
+                gap: "14px",
+              }}
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "12px",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <PlayCircle size={18} color="var(--primary-indigo)" />
+                  <h3 style={{ margin: 0, fontSize: "15.5px", fontWeight: 700 }}>
+                    Echo B2B Assistant Walkthrough
+                  </h3>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <a
+                    href={YOUTUBE_TUTORIAL_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn-warm-outlined"
+                    style={{
+                      padding: "5px 10px",
+                      fontSize: "12px",
+                      textDecoration: "none",
+                    }}
+                  >
+                    <ExternalLink size={12} />
+                    <span>Open on YouTube</span>
+                  </a>
+                  <button
+                    type="button"
+                    className="icon-action-btn"
+                    onClick={() => setShowWalkthroughModal(false)}
+                    aria-label="Close walkthrough"
+                  >
+                    <X size={17} />
+                  </button>
+                </div>
+              </div>
+
+              {embedUrl ? (
+                <div className="landing-video-frame" style={{ minHeight: "340px" }}>
+                  <iframe
+                    src={embedUrl}
+                    title="Echo B2B Assistant Product Walkthrough"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                  />
+                </div>
+              ) : (
+                <div style={{ padding: "24px", textAlign: "center" }}>
+                  <a
+                    href={YOUTUBE_TUTORIAL_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn-primary-indigo"
+                    style={{ textDecoration: "none", padding: "10px 18px" }}
+                  >
+                    <PlayCircle size={16} />
+                    <span>Watch Walkthrough on YouTube</span>
+                  </a>
+                </div>
+              )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

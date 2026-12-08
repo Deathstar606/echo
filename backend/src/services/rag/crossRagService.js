@@ -654,6 +654,183 @@ async function hybridSearchDocumentChunks({
   });
 }
 
+const DOC_NAME_STOPWORDS = new Set([
+  'policy', 'document', 'report', 'file', 'sheet', 'dataset', 'table',
+  'pdf', 'csv', 'docs', 'from', 'with', 'that', 'this', 'data',
+]);
+
+/**
+ * Coalesces fragmented same-page micro-chunks (< 350 chars) into cohesive page blocks
+ * so tabular PDF entries split across small sections stay intact for downstream reasoning.
+ *
+ * @param {Array<object>} chunks
+ * @param {{ maxCombinedChars?: number, microThresholdChars?: number }} [options]
+ * @returns {Array<object>}
+ */
+function coalescePageMicroChunks(
+  chunks = [],
+  { maxCombinedChars = 2200, microThresholdChars = 450 } = {}
+) {
+  if (!Array.isArray(chunks) || chunks.length === 0) return [];
+  const coalesced = [];
+  for (const rawChunk of chunks) {
+    if (!rawChunk || typeof rawChunk !== 'object') continue;
+    const text = String(rawChunk.raw_text || rawChunk.text || '')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    if (!text) continue;
+    const prev = coalesced[coalesced.length - 1];
+    const sameDocPage =
+      prev &&
+      String(prev.filename || '').toLowerCase() === String(rawChunk.filename || '').toLowerCase() &&
+      Number(prev.page_number || 1) === Number(rawChunk.page_number || 1);
+    const prevText = prev ? String(prev.raw_text || '').trim() : '';
+    const shouldMerge =
+      sameDocPage &&
+      (prevText.length < microThresholdChars || text.length < microThresholdChars) &&
+      prevText.length + 1 + text.length <= maxCombinedChars;
+
+    if (shouldMerge) {
+      prev.raw_text = `${prevText}\n${text}`;
+      const mergedIds = Array.isArray(prev.merged_chunk_ids)
+        ? [...prev.merged_chunk_ids]
+        : prev.chunk_id
+          ? [prev.chunk_id]
+          : [];
+      if (rawChunk.chunk_id) mergedIds.push(rawChunk.chunk_id);
+      prev.merged_chunk_ids = mergedIds;
+      prev.citation = buildDocumentCitation(prev);
+    } else {
+      const cloned = {
+        ...rawChunk,
+        raw_text: text,
+        merged_chunk_ids: rawChunk.chunk_id ? [rawChunk.chunk_id] : [],
+      };
+      cloned.citation = buildDocumentCitation(cloned);
+      coalesced.push(cloned);
+    }
+  }
+  return coalesced;
+}
+
+/**
+ * Dynamically detects workspace documents explicitly named in the user prompt (or expanded queries),
+ * loads all active chunks of those referenced document(s), and coalesces micro-chunks per page.
+ *
+ * @param {{
+ *   workspaceId: string,
+ *   prompt: string,
+ *   expandedQueries?: string[],
+ *   maxDocs?: number,
+ *   maxTotalChars?: number
+ * }} params
+ * @returns {Promise<Array<object>>}
+ */
+async function fetchReferencedDocumentCoalescedChunks({
+  workspaceId,
+  prompt = '',
+  expandedQueries = [],
+  maxDocs = 2,
+  maxTotalChars = 8500,
+}) {
+  const cleanWs = String(workspaceId || '').trim();
+  if (!cleanWs || !isLivePostgresPool()) return [];
+
+  const combinedText = [prompt, ...(Array.isArray(expandedQueries) ? expandedQueries : [])]
+    .join(' ')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/[^a-z0-9\s.]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!combinedText) return [];
+
+  let docs = [];
+  try {
+    const docRes = await query(
+      `SELECT doc_id, filename, doc_type
+       FROM workspace_documents
+       WHERE workspace_id = $1 AND is_active = true
+       ORDER BY created_at DESC;`,
+      [cleanWs]
+    );
+    docs = Array.isArray(docRes?.rows) ? docRes.rows : [];
+  } catch {
+    return [];
+  }
+  if (docs.length === 0) return [];
+
+  const matchedDocs = [];
+  for (const doc of docs) {
+    const fname = String(doc.filename || '').trim();
+    if (!fname) continue;
+    const stem = fname
+      .replace(/\.[^.]+$/, '')
+      .toLowerCase()
+      .replace(/[_-]+/g, ' ')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!stem) continue;
+
+    if (combinedText.includes(stem) || combinedText.includes(fname.toLowerCase())) {
+      matchedDocs.push({ ...doc, score: 100 });
+      continue;
+    }
+
+    const stemTokens = stem
+      .split(/\s+/)
+      .filter((t) => t.length >= 4 && !DOC_NAME_STOPWORDS.has(t));
+    if (stemTokens.length >= 2) {
+      const hits = stemTokens.filter((t) => combinedText.includes(t)).length;
+      if (hits >= 2 && hits >= Math.ceil(stemTokens.length * 0.5)) {
+        matchedDocs.push({ ...doc, score: hits });
+      }
+    }
+  }
+
+  if (matchedDocs.length === 0) return [];
+  matchedDocs.sort((a, b) => b.score - a.score);
+  const selectedDocs = matchedDocs.slice(0, maxDocs);
+
+  const out = [];
+  let charTotal = 0;
+  for (const doc of selectedDocs) {
+    try {
+      const chunkRes = await query(
+        `SELECT chunk_id, doc_id, COALESCE(workspace_document_id, doc_id) AS workspace_document_id,
+                workspace_id, workspace_id AS business_id, filename, page_number, chunk_index,
+                section_title, locator, breadcrumb_header, raw_text, enriched_text,
+                extracted_entities, doc_type, is_active, token_count, overlap_chars
+         FROM workspace_document_chunks
+         WHERE workspace_id = $1 AND doc_id = $2 AND is_active = true
+         ORDER BY page_number ASC, chunk_index ASC;`,
+        [cleanWs, doc.doc_id]
+      );
+      const coalesced = coalescePageMicroChunks(chunkRes?.rows || [], {
+        maxCombinedChars: 2200,
+        microThresholdChars: 450,
+      });
+      for (const c of coalesced) {
+        const len = String(c.raw_text || '').length;
+        if (out.length > 0 && charTotal + len > maxTotalChars) break;
+        out.push({
+          ...c,
+          isReferencedDocument: true,
+          rrf_score: 1,
+          hybrid_score: 100,
+          citation: buildDocumentCitation(c),
+        });
+        charTotal += len;
+      }
+    } catch {
+      // Ignore per-doc fetch errors cleanly
+    }
+  }
+  return out;
+}
+
 /**
  * Retrieves and ranks unstructured document chunks using Hybrid RRF Search on PostgreSQL
  * (with automatic in-memory fallback on unit-test mock pools).
@@ -707,6 +884,10 @@ function verifyCitations(claimedCitations, retrievedChunks = [], retrievedRows =
     if (!chunk || chunk.is_active === false) continue;
     const cid = String(chunk.chunk_id || chunk.id || '').trim().toLowerCase();
     if (cid) validChunkIds.add(cid);
+    for (const mid of Array.isArray(chunk.merged_chunk_ids) ? chunk.merged_chunk_ids : []) {
+      const mclean = String(mid || '').trim().toLowerCase();
+      if (mclean) validChunkIds.add(mclean);
+    }
     const fname = String(chunk.filename || chunk.source_name || '').trim().toLowerCase();
     if (fname) {
       validFilenames.add(fname);
@@ -1140,6 +1321,8 @@ module.exports = {
   retrieveLegacyInMemoryDocumentChunks,
   hybridSearchDocumentChunks,
   retrieveHybridDocumentChunks,
+  coalescePageMicroChunks,
+  fetchReferencedDocumentCoalescedChunks,
   verifyCitations,
   loadTableRowsForSchema,
   retrieveCrossDocumentContext,

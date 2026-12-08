@@ -490,21 +490,44 @@ const sheetSlice = createSlice({
         state.activeDisplayName = '';
         state.activeFileName = '';
         state.activeColumns = [];
-      } else {
-        const matched = state.availableTables.find(
-          (t) => t.entity.toLowerCase() === entity.toLowerCase()
-        );
-        state.activeDisplayName =
-          matched?.displayName ||
-          entity.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-        state.activeFileName = matched?.fileName || `${entity}.csv`;
-        if (matched && Array.isArray(matched.columns) && matched.columns.length > 0) {
-          state.activeColumns = matched.columns;
-        }
+        state.queryResult = null;
+        state.queryError = null;
+        state.queryStatus = 'idle';
+        return;
       }
-      state.queryResult = null;
-      state.queryError = null;
-      state.queryStatus = 'idle';
+
+      const matched = state.availableTables.find(
+        (t) => t.entity.toLowerCase() === entity.toLowerCase()
+      );
+      state.activeDisplayName =
+        matched?.displayName ||
+        entity.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+      state.activeFileName = matched?.fileName || `${entity}.csv`;
+      if (matched && Array.isArray(matched.columns) && matched.columns.length > 0) {
+        state.activeColumns = matched.columns;
+      }
+
+      const multiTableMap = state.queryResult?.matchedRowsByTable;
+      const matchedTableKey =
+        multiTableMap && typeof multiTableMap === 'object'
+          ? Object.keys(multiTableMap).find(
+              (k) => k.toLowerCase() === entity.toLowerCase()
+            )
+          : null;
+      if (matchedTableKey && Array.isArray(multiTableMap[matchedTableKey]) && multiTableMap[matchedTableKey].length > 0) {
+        const tableRows = multiTableMap[matchedTableKey];
+        state.queryResult = {
+          ...state.queryResult,
+          entity,
+          rows: tableRows,
+          matchedIds: tableRows.map((r) => r?.id).filter(Boolean),
+          count: tableRows.length,
+        };
+      } else {
+        state.queryResult = null;
+        state.queryError = null;
+        state.queryStatus = 'idle';
+      }
     },
     setSheetNlPrompt(state, action) {
       state.nlPrompt = action.payload;
@@ -525,8 +548,28 @@ const sheetSlice = createSlice({
           state.activeColumns = matched.columns;
         }
       }
-      const rows = Array.isArray(payload.rows) ? payload.rows : [];
-      const matchedIds = rows.map((r) => r.id).filter(Boolean);
+      const stripHelperKeys = (row) => {
+        if (!row || typeof row !== 'object') return row;
+        const { table_name, _table_name, _row_id, ...rest } = row;
+        return rest;
+      };
+      const rows = (Array.isArray(payload.rows) ? payload.rows : []).map(stripHelperKeys);
+      let matchedIds = rows.map((r) => r?.id).filter(Boolean);
+      if (matchedIds.length === 0 && Array.isArray(payload.matched_ids)) {
+        matchedIds = payload.matched_ids.filter(Boolean);
+      }
+      const rawByTable =
+        payload.matched_rows_by_table && typeof payload.matched_rows_by_table === 'object'
+          ? payload.matched_rows_by_table
+          : null;
+      const cleanedByTable = rawByTable
+        ? Object.fromEntries(
+            Object.entries(rawByTable).map(([k, list]) => [
+              k,
+              Array.isArray(list) ? list.map(stripHelperKeys) : [],
+            ])
+          )
+        : null;
       state.queryStatus = 'succeeded';
       state.queryError = null;
       state.mutationPreview = null;
@@ -541,6 +584,7 @@ const sheetSlice = createSlice({
         message: payload.answer || payload.message || null,
         interpretedQuery: payload.interpretedQuery || null,
         rows,
+        matchedRowsByTable: cleanedByTable,
       };
     },
     clearSheetFiltersAndFeedback(state) {

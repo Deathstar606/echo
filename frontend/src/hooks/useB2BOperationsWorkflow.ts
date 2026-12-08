@@ -481,16 +481,43 @@ export function useB2BOperationsWorkflow({
             ? 'CROSS_SOURCE_READ'
             : String(res.intent || 'CONVERSATIONAL').toUpperCase();
         turnTable =
+          res.target_entity ||
           res.highlighted_rows?.[0]?.table_name ||
+          (res.matched_rows_by_table ? Object.keys(res.matched_rows_by_table)[0] : undefined) ||
           res.rows?.[0]?.table_name ||
           activeEntity ||
           null;
         turnMatchedIds =
-          Array.isArray(res.highlighted_rows) && res.highlighted_rows.length > 0
-            ? res.highlighted_rows.map((h) => String(h.row_identifier || '').trim()).filter(Boolean)
-            : Array.isArray(res.rows)
-              ? res.rows.map((r) => String(r?.id || '').trim()).filter(Boolean)
+          Array.isArray(res.matched_row_ids) && res.matched_row_ids.length > 0
+            ? res.matched_row_ids
+            : Array.isArray(res.highlighted_rows) && res.highlighted_rows.length > 0
+              ? res.highlighted_rows.map((h) => String(h.row_identifier || '').trim()).filter(Boolean)
+              : Array.isArray(res.rows)
+                ? res.rows.map((r) => String(r?.id || '').trim()).filter(Boolean)
+                : [];
+        const matchedTableRows =
+          Array.isArray(res.rows) && res.rows.length > 0
+            ? res.rows
+            : turnTable && res.matched_rows_by_table && Array.isArray(res.matched_rows_by_table[turnTable])
+              ? res.matched_rows_by_table[turnTable]
               : [];
+        if (matchedTableRows.length > 0 && turnTable) {
+          onApplySheetQueryResult?.({
+            status: 'SHEET_QUERY',
+            intent: 'sheet_query',
+            entity: turnTable,
+            prompt: promptToRun,
+            message: res.answer || res.message || '',
+            answer: res.answer || res.message || '',
+            count: matchedTableRows.length,
+            rows: matchedTableRows,
+            matched_ids: turnMatchedIds,
+            matched_rows_by_table: res.matched_rows_by_table,
+            highlighted_rows: res.highlighted_rows,
+            citations: res.citations || [],
+          });
+          stageSummary = `${matchedTableRows.length} matched row(s) shown in table`;
+        }
         setConversationalData(res);
         setWorkflowStatus('conversational');
         onMutationsPreviewChange?.([]);
