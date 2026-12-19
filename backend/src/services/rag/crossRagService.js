@@ -331,11 +331,16 @@ async function retrieveLegacyInMemoryDocumentChunks(
     Array.isArray(options.docTypes) && options.docTypes.length > 0
       ? new Set(options.docTypes.map((d) => String(d).toLowerCase()))
       : null;
+  const docIdsFilter =
+    Array.isArray(options.docIds) && options.docIds.length > 0
+      ? new Set(options.docIds.map((id) => String(id).trim()).filter(Boolean))
+      : null;
   const allChunks = await getChunksForBusiness(businessId);
   const chunks = (allChunks || []).filter(
     (c) =>
       c.is_active !== false &&
-      (!docTypesFilter || docTypesFilter.has(String(c.doc_type || 'general').toLowerCase()))
+      (!docTypesFilter || docTypesFilter.has(String(c.doc_type || 'general').toLowerCase())) &&
+      (!docIdsFilter || docIdsFilter.has(String(c.doc_id || c.workspace_document_id || '').trim()))
   );
   if (chunks.length === 0) return [];
 
@@ -471,6 +476,7 @@ async function retrieveLegacyInMemoryDocumentChunks(
  *   query: string,
  *   expandedQueries?: string[],
  *   docTypes?: string[] | null,
+ *   docIds?: string[] | null,
  *   topK?: number
  * }} params
  */
@@ -479,6 +485,7 @@ async function hybridSearchDocumentChunks({
   query: rawQuery,
   expandedQueries = [],
   docTypes = null,
+  docIds = null,
   topK = 6,
 }) {
   const cleanWs = String(workspaceId || '').trim();
@@ -488,6 +495,10 @@ async function hybridSearchDocumentChunks({
     Array.isArray(docTypes) && docTypes.length > 0
       ? docTypes.map((d) => String(d).trim().toLowerCase()).filter(Boolean)
       : null;
+  const cleanDocIds =
+    Array.isArray(docIds) && docIds.length > 0
+      ? docIds.map((id) => String(id).trim()).filter(Boolean)
+      : null;
 
   if (!cleanWs || !cleanQuery) return [];
 
@@ -495,7 +506,7 @@ async function hybridSearchDocumentChunks({
     return retrieveLegacyInMemoryDocumentChunks(
       cleanWs,
       [cleanQuery, ...(expandedQueries || [])].join(' '),
-      { topK: safeTopK, docTypes: cleanDocTypes }
+      { topK: safeTopK, docTypes: cleanDocTypes, docIds: cleanDocIds }
     );
   }
 
@@ -505,6 +516,7 @@ async function hybridSearchDocumentChunks({
       return retrieveLegacyInMemoryDocumentChunks(cleanWs, cleanQuery, {
         topK: safeTopK,
         docTypes: cleanDocTypes,
+        docIds: cleanDocIds,
       });
     }
 
@@ -523,6 +535,7 @@ async function hybridSearchDocumentChunks({
           WHERE workspace_id = $1
             AND is_active = true
             AND ($2::text[] IS NULL OR doc_type = ANY($2::text[]))
+            AND ($8::uuid[] IS NULL OR doc_id = ANY($8::uuid[]))
             AND embedding IS NOT NULL
           ORDER BY embedding <=> $3${vecCast} ASC, chunk_index ASC
           LIMIT 20
@@ -544,6 +557,7 @@ async function hybridSearchDocumentChunks({
             WHERE workspace_id = $1
               AND is_active = true
               AND ($2::text[] IS NULL OR doc_type = ANY($2::text[]))
+              AND ($8::uuid[] IS NULL OR doc_id = ANY($8::uuid[]))
           ) sub
           WHERE lex_raw_score > 0.02
           ORDER BY lex_raw_score DESC, chunk_index ASC
@@ -577,6 +591,7 @@ async function hybridSearchDocumentChunks({
         orTsQuery,
         codePatterns,
         safeTopK,
+        cleanDocIds,
       ]);
       if (Array.isArray(res?.rows)) {
         return res.rows.map((r) => ({
@@ -609,6 +624,7 @@ async function hybridSearchDocumentChunks({
             WHERE workspace_id = $1
               AND is_active = true
               AND ($2::text[] IS NULL OR doc_type = ANY($2::text[]))
+              AND ($7::uuid[] IS NULL OR doc_id = ANY($7::uuid[]))
           ) sub
           WHERE lex_raw_score > 0.02
           ORDER BY lex_raw_score DESC, chunk_index ASC
@@ -632,6 +648,7 @@ async function hybridSearchDocumentChunks({
         orTsQuery,
         codePatterns,
         safeTopK,
+        cleanDocIds,
       ]);
       if (Array.isArray(res?.rows)) {
         return res.rows.map((r) => ({
@@ -651,6 +668,7 @@ async function hybridSearchDocumentChunks({
   return retrieveLegacyInMemoryDocumentChunks(cleanWs, cleanQuery, {
     topK: safeTopK,
     docTypes: cleanDocTypes,
+    docIds: cleanDocIds,
   });
 }
 

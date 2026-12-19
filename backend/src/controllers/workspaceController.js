@@ -10,6 +10,7 @@ const {
   getChunksForBusiness,
   prewarmWorkspaceDocumentCaches,
   updateDocumentContentById,
+  setDocumentActiveState,
   deleteDocumentById,
   clearDocumentsForBusiness,
 } = require('../services/rag/documentIngestionService');
@@ -21,10 +22,14 @@ const {
   importSheetRecordsToDatabase,
 } = require('../services/sheets/sheetCsvImportService');
 const {
-  executeWorkspaceOperation,
-  resolveSocraticWorkflow,
-  confirmWorkspaceOperation,
+  executeWorkspaceOperation: legacyExecuteWorkspaceOperation,
+  resolveSocraticWorkflow: legacyResolveSocraticWorkflow,
+  confirmWorkspaceOperation: legacyConfirmWorkspaceOperation,
 } = require('../services/operations/socraticOperationsService');
+const engine = require('../services/engine');
+const {
+  hasCustomWorkspaceGeminiGenerator,
+} = require('../services/llm/geminiService');
 const {
   generateWorkspaceCustomerReply,
 } = require('../services/operations/workspaceReplyService');
@@ -371,13 +376,25 @@ async function executeOperation(req, res, next) {
       });
     }
 
-    const result = await executeWorkspaceOperation({
-      businessId,
-      prompt,
-      entity: tableEntity,
-      history: normalizedHistory,
-      sessionId,
-    });
+    const selectedSources =
+      req.body?.selected_sources ?? req.body?.selectedSources ?? undefined;
+
+    const result = hasCustomWorkspaceGeminiGenerator()
+      ? await legacyExecuteWorkspaceOperation({
+          businessId,
+          prompt,
+          entity: tableEntity,
+          history: normalizedHistory,
+          sessionId,
+        })
+      : await engine.executeWorkspaceOperation({
+          businessId,
+          prompt,
+          entity: tableEntity,
+          history: normalizedHistory,
+          sessionId,
+          selectedSources,
+        });
 
     return res.status(200).json(result);
   } catch (err) {
@@ -401,11 +418,17 @@ async function resolveSocratic(req, res, next) {
       req.body?.optionId ??
       null;
 
-    const result = await resolveSocraticWorkflow({
-      workflowId,
-      selectedOptions,
-      businessId,
-    });
+    const result = hasCustomWorkspaceGeminiGenerator()
+      ? await legacyResolveSocraticWorkflow({
+          workflowId,
+          selectedOptions,
+          businessId,
+        })
+      : await engine.resolveSocraticWorkflow({
+          workflowId,
+          selectedOptions,
+          businessId,
+        });
 
     return res.status(200).json(result);
   } catch (err) {
@@ -439,17 +462,29 @@ async function confirmOperation(req, res, next) {
     );
 
     const sessionId = resolveSessionIdFromReq(req, businessId, 'user');
-    const result = await confirmWorkspaceOperation({
-      workflowId,
-      businessId,
-      confirm,
-      dryRun,
-      editedEmails,
-      action,
-      editedMutations,
-      allowPartialNullable,
-      sessionId,
-    });
+    const result = hasCustomWorkspaceGeminiGenerator()
+      ? await legacyConfirmWorkspaceOperation({
+          workflowId,
+          businessId,
+          confirm,
+          dryRun,
+          editedEmails,
+          action,
+          editedMutations,
+          allowPartialNullable,
+          sessionId,
+        })
+      : await engine.confirmWorkspaceOperation({
+          workflowId,
+          businessId,
+          confirm,
+          dryRun,
+          editedEmails,
+          action,
+          editedMutations,
+          allowPartialNullable,
+          sessionId,
+        });
 
     return res.status(200).json(result);
   } catch (err) {
@@ -656,6 +691,66 @@ async function updateDocument(req, res, next) {
 }
 
 /**
+ * PATCH /api/workspaces/:workspaceId/documents/:docIdentifier/active
+ * PATCH /api/businesses/:businessId/documents/:docIdentifier/active
+ * Toggles is_active across workspace_documents and workspace_document_chunks.
+ */
+async function setDocumentActive(req, res, next) {
+  try {
+    const businessId = await requireBusinessId(req);
+    const rawIdentifier = req.params.docIdentifier || req.params.docId;
+    if (!rawIdentifier || !String(rawIdentifier).trim()) {
+      throw new AppError('Document identifier (ID or filename) is required.', 400);
+    }
+    if (typeof req.body?.is_active !== 'boolean') {
+      throw new AppError('Request body must include boolean field "is_active".', 400);
+    }
+
+    const docIdentifier = decodeURIComponent(String(rawIdentifier).trim());
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    let targetDocId = null;
+    let targetFilename = docIdentifier;
+
+    if (UUID_RE.test(docIdentifier)) {
+      const found = await query(
+        `SELECT doc_id, filename FROM workspace_documents WHERE workspace_id = $1 AND doc_id = $2 LIMIT 1;`,
+        [businessId, docIdentifier]
+      );
+      if (found?.rows?.length > 0) {
+        targetDocId = found.rows[0].doc_id;
+        targetFilename = found.rows[0].filename;
+      }
+    } else {
+      const found = await query(
+        `SELECT doc_id, filename FROM workspace_documents WHERE workspace_id = $1 AND LOWER(filename) = LOWER($2) LIMIT 1;`,
+        [businessId, docIdentifier]
+      );
+      if (found?.rows?.length > 0) {
+        targetDocId = found.rows[0].doc_id;
+        targetFilename = found.rows[0].filename;
+      }
+    }
+
+    if (!targetDocId) {
+      throw new AppError(`Document "${docIdentifier}" not found in this workspace.`, 404);
+    }
+
+    const result = await setDocumentActiveState(businessId, targetDocId, req.body.is_active);
+    return res.status(200).json({
+      status: 'ok',
+      business_id: businessId,
+      workspace_id: businessId,
+      doc_id: targetDocId,
+      filename: targetFilename,
+      is_active: req.body.is_active,
+      updated_chunks: result?.updatedChunks ?? result?.updated_chunks ?? 0,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+/**
  * DELETE /api/workspace/documents/:docIdentifier
  * DELETE /api/workspaces/:workspaceId/documents/:docIdentifier
  * Deletes a single indexed unstructured document and all of its chunks for the active workspace.
@@ -725,6 +820,7 @@ module.exports = {
   getDocuments,
   getDocumentChunks,
   updateDocument,
+  setDocumentActive,
   deleteDocument,
   clearDocuments,
   seedDemoWorkspace,

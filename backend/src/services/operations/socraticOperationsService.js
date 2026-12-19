@@ -3807,12 +3807,32 @@ async function executeWorkspaceOperation({
   entity = null,
   history = [],
   sessionId = null,
+  selectedSources = undefined,
 }) {
   if (!businessId) {
     throw new AppError('A business ID is required to execute a workspace operation.', 400);
   }
   if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
     throw new AppError('Prompt is required to execute a workspace operation.', 400);
+  }
+  let hasLivePool = false;
+  try {
+    const { getPool } = require('../../../db');
+    const p = getPool();
+    hasLivePool = Boolean(p && typeof p.connect === 'function');
+  } catch {
+    hasLivePool = false;
+  }
+  if (hasLivePool && !hasCustomWorkspaceGeminiGenerator()) {
+    const engine = require('../engine');
+    return engine.executeWorkspaceOperation({
+      businessId,
+      prompt,
+      entity,
+      history,
+      sessionId,
+      selectedSources,
+    });
   }
 
   const rawNormalizedHistory = normalizeConversationHistory(history);
@@ -4325,6 +4345,14 @@ async function resolveSocraticWorkflow({
   if (!workflow) {
     throw new AppError(`Workflow "${workflowId}" was not found.`, 404);
   }
+  if (workflow.engine_version === 'v2' || !hasCustomWorkspaceGeminiGenerator()) {
+    const engine = require('../engine');
+    return engine.resolveSocraticWorkflow({
+      workflowId,
+      selectedOptions,
+      businessId,
+    });
+  }
   if (businessId && workflow.business_id !== businessId) {
     throw new AppError(`Workflow "${workflowId}" was not found.`, 404);
   }
@@ -4412,6 +4440,20 @@ async function confirmWorkspaceOperation({
   const workflow = await loadWorkflowState(workflowId);
   if (!workflow) {
     throw new AppError(`Workflow "${workflowId}" was not found.`, 404);
+  }
+  if (workflow.engine_version === 'v2' || !hasCustomWorkspaceGeminiGenerator()) {
+    const engine = require('../engine');
+    return engine.confirmWorkspaceOperation({
+      workflowId,
+      businessId,
+      confirm,
+      dryRun,
+      editedEmails,
+      action,
+      editedMutations,
+      allowPartialNullable,
+      sessionId,
+    });
   }
   if (!businessId || workflow.business_id !== businessId) {
     throw new AppError(`Workflow "${workflowId}" was not found.`, 404);

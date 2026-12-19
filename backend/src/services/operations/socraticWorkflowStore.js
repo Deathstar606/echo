@@ -12,12 +12,17 @@ async function ensureWorkflowTableExists() {
       CREATE TABLE IF NOT EXISTS socratic_workflows (
         workflow_id UUID PRIMARY KEY,
         business_id UUID,
+        workspace_id UUID,
         status VARCHAR(64) NOT NULL,
         prompt TEXT NOT NULL,
         payload JSONB NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+    `);
+    await query(`
+      ALTER TABLE socratic_workflows
+        ADD COLUMN IF NOT EXISTS workspace_id UUID;
     `);
     workflowTableInitialized = true;
   } catch {
@@ -26,33 +31,36 @@ async function ensureWorkflowTableExists() {
 }
 
 async function saveWorkflowState(workflow) {
+  if (!workflow || !workflow.workflow_id) return;
   WORKFLOW_STORE.set(workflow.workflow_id, workflow);
   const serialized = JSON.stringify(workflow);
-  void (async () => {
-    try {
-      await ensureWorkflowTableExists();
-      await query(
-        `
-          INSERT INTO socratic_workflows (workflow_id, business_id, status, prompt, payload, updated_at)
-          VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
-          ON CONFLICT (workflow_id)
-          DO UPDATE SET
-            status = EXCLUDED.status,
-            payload = EXCLUDED.payload,
-            updated_at = NOW();
-        `,
-        [
-          workflow.workflow_id,
-          workflow.business_id || null,
-          workflow.status,
-          workflow.prompt || '',
-          serialized,
-        ]
-      );
-    } catch {
-      // In-memory store remains authoritative
-    }
-  })();
+  try {
+    await ensureWorkflowTableExists();
+    await query(
+      `
+        INSERT INTO socratic_workflows (workflow_id, business_id, workspace_id, status, prompt, payload, updated_at)
+        VALUES ($1, $2, $2, $3, $4, $5::jsonb, NOW())
+        ON CONFLICT (workflow_id)
+        DO UPDATE SET
+          business_id = EXCLUDED.business_id,
+          workspace_id = EXCLUDED.workspace_id,
+          status = EXCLUDED.status,
+          prompt = EXCLUDED.prompt,
+          payload = EXCLUDED.payload,
+          updated_at = NOW();
+      `,
+      [
+        workflow.workflow_id,
+        workflow.business_id || null,
+        workflow.status || 'CLARIFICATION_REQUIRED',
+        workflow.prompt || '',
+        serialized,
+      ]
+    );
+  } catch (err) {
+    // Fallback gracefully on non-live/mock pools when DB persistence is unavailable
+    console.warn('[SocraticWorkflowStore] Failed to persist workflow to PostgreSQL:', err.message);
+  }
 }
 
 async function loadWorkflowState(workflowId) {

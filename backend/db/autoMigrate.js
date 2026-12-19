@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { getPool } = require('./index');
 const { runPhase1Migration } = require('../src/db/migrations/phase1_hybrid_rag_and_memory');
+const { runPhase4Migration } = require('../src/db/migrations/phase4_rules_and_working_set');
 
 const DEFAULT_BUSINESS_ID = '684a8863-5094-4c8b-9b15-c50c06335b7f';
 const DEMO_OPS_BUSINESS_ID = '11111111-2222-3333-4444-555555555555';
@@ -76,6 +77,12 @@ async function autoMigrateDatabase() {
       await runPhase1Migration(pool);
     } catch (phase1Err) {
       console.warn('[AutoMigrate] Phase 1 migration check warning:', phase1Err.message);
+    }
+
+    try {
+      await runPhase4Migration(pool);
+    } catch (phase4Err) {
+      console.warn('[AutoMigrate] Phase 4 migration check warning:', phase4Err.message);
     }
 
     // 3. Ensure default workspace and demo operations workspace exist

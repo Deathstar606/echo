@@ -23,8 +23,15 @@ const {
 } = require('../middleware/validate');
 const {
   getDocumentChunks,
+  setDocumentActive,
   deleteDocument,
 } = require('../controllers/workspaceController');
+const {
+  listRules,
+  createRule,
+  updateRule,
+  deleteRule,
+} = require('../controllers/workspaceRulesController');
 const sheetRoutes = require('./sheetRoutes');
 
 const router = express.Router();
@@ -144,8 +151,15 @@ router.post(
   postAgentReplyToConversation
 );
 
-// Document Inspection & Deletion Endpoints
+// Workspace Rules CRUD Endpoints
+router.get('/:businessId/rules', validateBusinessIdParam, listRules);
+router.post('/:businessId/rules', validateBusinessIdParam, createRule);
+router.patch('/:businessId/rules/:ruleId', validateBusinessIdParam, updateRule);
+router.delete('/:businessId/rules/:ruleId', validateBusinessIdParam, deleteRule);
+
+// Document Inspection, Activation & Deletion Endpoints
 router.get('/:businessId/documents/:docIdentifier/chunks', validateBusinessIdParam, getDocumentChunks);
+router.patch('/:businessId/documents/:docIdentifier/active', validateBusinessIdParam, setDocumentActive);
 router.delete('/:businessId/documents/:docIdentifier', validateBusinessIdParam, deleteDocument);
 
 // Phase 4: Spreadsheet Products and Services Routes (scoped to businessId)

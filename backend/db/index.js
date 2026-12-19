@@ -91,9 +91,41 @@ async function withTransaction(callback) {
   }
 }
 
+/**
+ * Executes a callback inside a read-only database transaction with bounded statement timeout.
+ */
+async function withReadOnlyTransaction(callback, { statementTimeoutMs = 5000 } = {}) {
+  const parsed = Number(statementTimeoutMs);
+  const safeTimeoutMs = Number.isFinite(parsed)
+    ? Math.min(15000, Math.max(500, Math.trunc(parsed)))
+    : 5000;
+
+  const pool = getPool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+    await client.query('SET TRANSACTION READ ONLY');
+    await client.query(`SET LOCAL statement_timeout = ${safeTimeoutMs}`);
+    const result = await callback(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackError) {
+      console.error('Failed to rollback read-only transaction:', rollbackError.message);
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
   getPool,
   setPool,
   query,
   withTransaction,
+  withReadOnlyTransaction,
 };

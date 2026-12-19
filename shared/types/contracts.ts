@@ -368,7 +368,8 @@ export interface CustomerRegistrationResponse {
 }
 
 export interface AnnouncementDraftRequest {
-  prompt: string;
+  announcement: string;
+  prompt?: string;
 }
 
 export interface AnnouncementDraftResponse {
@@ -499,8 +500,62 @@ export interface WorkspaceEmailPreview {
   };
 }
 
+export interface SelectedSourcesInput {
+  tables: string[];
+  document_ids: string[];
+}
+
+export interface WorkspaceExecuteRequest {
+  business_id?: string;
+  workspace_id?: string;
+  prompt: string;
+  entity?: 'user' | 'customer' | string | null;
+  table_name?: string | null;
+  active_table?: string | null;
+  session_id?: string;
+  customer_context?: {
+    customer_name?: string;
+    customer_email?: string;
+    reference_id?: string;
+    inquiry_id?: string;
+  };
+  history?: Array<ConversationHistoryTurn | { role: 'user' | 'assistant'; content: string }>;
+  conversation_history?: ConversationHistoryTurn[];
+  selected_sources?: SelectedSourcesInput;
+}
+
+export interface WorkspaceRule {
+  id: string;
+  workspace_id: string;
+  title: string;
+  rule_type: 'text' | 'document';
+  content: string | null;
+  doc_id: string | null;
+  is_active: boolean;
+  priority: number;
+  created_at: string;
+  updated_at: string;
+  filename?: string | null;
+  chunk_count?: number | null;
+  doc_is_active?: boolean | null;
+}
+
+export interface WorkingSetSummary {
+  active_count_by_table: Record<string, number>;
+  excluded_count_by_table: Record<string, number>;
+  links_count: number;
+  unselected_sources_hint?: {
+    tables: string[];
+    documents: Array<{ doc_id: string; filename: string }>;
+  };
+}
+
+export type HitlTier = 'clarification' | 'action_preview';
+
 export interface ClarificationRequiredPayload {
   status: 'CLARIFICATION_REQUIRED';
+  hitl_tier?: HitlTier;
+  working_set?: WorkingSetSummary;
   workflow_id: string;
   target_entity?: string;
   matched_row_ids?: string[];
@@ -513,6 +568,8 @@ export interface ClarificationRequiredPayload {
 
 export interface PreviewReadyPayload {
   status: 'PREVIEW_READY';
+  hitl_tier?: HitlTier;
+  working_set?: WorkingSetSummary;
   workflow_id: string;
   workflow_type?: 'socratic_b2b' | 'document_table_sync';
   operation_mode?: 'create' | 'update' | 'delete' | 'mixed';
@@ -545,6 +602,8 @@ export interface PreviewReadyPayload {
 
 export interface ExecutedPayload {
   status: 'EXECUTED';
+  hitl_tier?: HitlTier;
+  working_set?: WorkingSetSummary;
   workflow_id: string;
   target_entity?: string;
   created_rows_count?: number;
@@ -574,6 +633,8 @@ export interface CancelledPayload {
 export interface ConversationalPayload {
   status: 'CONVERSATIONAL';
   conversational: true;
+  hitl_tier?: HitlTier;
+  working_set?: WorkingSetSummary;
   intent: string;
   message: string;
   citations: Citation[];
@@ -634,3 +695,5 @@ export type WorkspaceOperationResponse =
   | PreviewReadyPayload
   | ExecutedPayload
   | CancelledPayload;
+
+export type WorkspaceExecuteResponse = WorkspaceOperationResponse;

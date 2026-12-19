@@ -15,41 +15,14 @@ async function generateWorkspaceCustomerReply({
   sessionId = null,
 }) {
   if (!hasCustomGenerator()) {
-    const routerResult = await classifyIntentAndExpandQueries({
-      businessId: workspace.id,
-      prompt: customerMessage,
-      requestEntity: 'customer',
-      history: conversationHistory,
-      sessionId,
-    });
-
-    const reactRes = await runBoundedReActLoop({
-      businessId: workspace.id,
-      prompt: customerMessage,
-      entity: routerResult.primary_table || null,
-      requestEntity: 'customer',
+    const engine = require('../engine');
+    return engine.generateWorkspaceCustomerReply({
+      workspace,
+      customerMessage,
       customerContext,
-      routerResult,
+      conversationHistory,
       sessionId,
-      maxSteps: 3,
     });
-
-    const suggestion = reactRes.answer || reactRes.message;
-    return {
-      aiResponse: {
-        category: reactRes.category || 'customer_inquiry',
-        suggestions: [suggestion],
-        missing_information: reactRes.missing_information || [],
-      },
-      retrievedContext: {
-        citations: reactRes.citations || [],
-        document_chunks: [],
-        table_rows: [],
-      },
-      suggestion,
-      citations: reactRes.citations || [],
-      reactTelemetry: reactRes.react_telemetry || null,
-    };
   }
 
   const queryParts = [

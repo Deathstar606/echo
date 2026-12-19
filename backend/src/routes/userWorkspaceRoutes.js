@@ -12,8 +12,15 @@ const {
 const {
   getDocumentChunks,
   updateDocument,
+  setDocumentActive,
   deleteDocument,
 } = require('../controllers/workspaceController');
+const {
+  listRules,
+  createRule,
+  updateRule,
+  deleteRule,
+} = require('../controllers/workspaceRulesController');
 const AppError = require('../utils/AppError');
 const router = express.Router();
 
@@ -204,8 +211,19 @@ router.put('/:workspaceId', async (req, res, next) => {
   }
 });
 
+// Workspace Rules CRUD Endpoints
+// GET/POST /api/workspaces/:workspaceId/rules
+// PATCH/DELETE /api/workspaces/:workspaceId/rules/:ruleId
+router.get('/:workspaceId/rules', listRules);
+router.post('/:workspaceId/rules', createRule);
+router.patch('/:workspaceId/rules/:ruleId', updateRule);
+router.delete('/:workspaceId/rules/:ruleId', deleteRule);
+
 // GET /api/workspaces/:workspaceId/documents/:docIdentifier/chunks
 router.get('/:workspaceId/documents/:docIdentifier/chunks', getDocumentChunks);
+
+// PATCH /api/workspaces/:workspaceId/documents/:docIdentifier/active
+router.patch('/:workspaceId/documents/:docIdentifier/active', setDocumentActive);
 
 // PATCH /api/workspaces/:workspaceId/documents/:docIdentifier
 router.patch('/:workspaceId/documents/:docIdentifier', updateDocument);

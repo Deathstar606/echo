@@ -1,12 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import {
-  motion,
-  AnimatePresence,
-  useScroll,
-  useTransform,
-  useSpring,
-} from "framer-motion";
+import { motion, AnimatePresence } from "framer-motion";
 import {
   Building2,
   KeyRound,
@@ -125,7 +119,6 @@ const fadeUpVariant = {
 export default function LandingPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const heroSectionRef = useRef(null);
   const authSectionRef = useRef(null);
   const emailFieldRef = useRef(null);
 
@@ -133,22 +126,6 @@ export default function LandingPage() {
   const [activeWsName, setActiveWsName] = useState(getActiveWorkspaceName());
   const [currentUser, setCurrentUserState] = useState(getLoggedInUser());
   const [showWalkthroughModal, setShowWalkthroughModal] = useState(false);
-
-  const { scrollYProgress: heroScrollProgress } = useScroll({
-    target: heroSectionRef,
-    offset: ["start start", "end start"],
-  });
-  const smoothHeroScroll = useSpring(heroScrollProgress, {
-    stiffness: 110,
-    damping: 22,
-    mass: 0.35,
-  });
-  const prismRotateX = useTransform(smoothHeroScroll, [0, 1], [18, -22]);
-  const prismRotateY = useTransform(smoothHeroScroll, [0, 1], [-24, 26]);
-  const prismRotateZ = useTransform(smoothHeroScroll, [0, 1], [-6, 12]);
-  const prismTranslateY = useTransform(smoothHeroScroll, [0, 1], [0, -34]);
-  const ringScale = useTransform(smoothHeroScroll, [0, 1], [1, 1.12]);
-  const ringOpacity = useTransform(smoothHeroScroll, [0, 0.85, 1], [0.9, 0.55, 0.25]);
 
   const [authMode, setAuthMode] = useState("login"); // 'login' | 'register'
   const [emailInput, setEmailInput] = useState("");
@@ -348,37 +325,7 @@ export default function LandingPage() {
         {/* =================================================================
             SECTION 1: HERO & INTEGRATED WORKSPACE SIGN-IN
             ================================================================= */}
-        <section id="hero" ref={heroSectionRef} className="landing-hero-section">
-          {/* Minimal Scroll-Based 3D Prism Stage */}
-          <div className="hero-3d-stage" aria-hidden="true">
-            <motion.div
-              className="hero-3d-orbit-ring"
-              style={{
-                scale: ringScale,
-                opacity: ringOpacity,
-                rotateX: prismRotateX,
-                rotateY: prismRotateY,
-              }}
-            />
-            <motion.div
-              className="hero-3d-cube"
-              style={{
-                rotateX: prismRotateX,
-                rotateY: prismRotateY,
-                rotateZ: prismRotateZ,
-                y: prismTranslateY,
-              }}
-            >
-              <span className="hero-3d-face is-front" />
-              <span className="hero-3d-face is-back" />
-              <span className="hero-3d-face is-right" />
-              <span className="hero-3d-face is-left" />
-              <span className="hero-3d-face is-top" />
-              <span className="hero-3d-face is-bottom" />
-              <span className="hero-3d-core" />
-            </motion.div>
-          </div>
-
+        <section id="hero" className="landing-hero-section">
           <div className="landing-hero-grid">
             {/* Left Column: Editorial Hero Copy */}
             <motion.div

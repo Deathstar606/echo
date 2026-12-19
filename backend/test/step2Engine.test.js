@@ -1,0 +1,888 @@
+require('../src/config/env');
+process.env.SMTP_TEST_MODE = 'true';
+
+const crypto = require('node:crypto');
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+
+const { getPool, query } = require('../db');
+const { setAdapterOverrides, resetGatewayHealth } = require('../src/services/llm/llmGatewayService');
+const {
+  createWorkspaceRule,
+  deleteWorkspaceRule,
+} = require('../src/services/rules/workspaceRulesService');
+const {
+  refreshWorkspaceTableMetadata,
+  invalidateWorkspaceMetadataCache,
+} = require('../src/services/sheets/workspaceTableMetadataService');
+const {
+  executeWorkspaceOperation,
+  resolveSocraticWorkflow,
+  confirmWorkspaceOperation,
+  generateWorkspaceCustomerReply,
+  executeSafeReadSql,
+  loadWorkingSet,
+  updateWorkingSet,
+  compileActionPreview,
+} = require('../src/services/engine');
+
+const VELOURA_WS_ID = '684a8863-5094-4c8b-9b15-c50c06335b7f';
+const COMPANY_POLICY_DOC_ID = '63b5beff-2226-4735-9a7d-fcafbb80eaa8';
+
+function makeMockOpenAIResponse(obj) {
+  return {
+    text: JSON.stringify(obj),
+    parsedJson: obj,
+    usage: { promptTokens: 200, completionTokens: 80, cachedTokens: 0 },
+  };
+}
+
+describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () => {
+  const testSessionPrefix = `step2-test-${crypto.randomUUID().slice(0, 8)}`;
+  const createdRuleIds = [];
+  const createdWorkflowIds = [];
+  const createdBackorderIds = [];
+  const createdProductIds = [];
+  let testProductRow = null;
+  let testBoPass = null;
+  let testBoFail = null;
+
+  before(async () => {
+    // Seed 1 isolated test product + 2 isolated test backorders (deleted in after())
+    const prodName = `Step2TestJacket-${testSessionPrefix}`;
+    const boPassId = `BO-S2P-${testSessionPrefix.slice(-6).toUpperCase()}`;
+    const boFailId = `BO-S2F-${testSessionPrefix.slice(-6).toUpperCase()}`;
+
+    const prodIns = await query(
+      `INSERT INTO products (business_id, workspace_id, name, category, stock, price)
+       VALUES ($1, $1, $2, 'Test', 25, 120.00)
+       RETURNING *;`,
+      [VELOURA_WS_ID, prodName]
+    );
+    testProductRow = prodIns.rows[0];
+    createdProductIds.push(testProductRow.id);
+
+    const boIns1 = await query(
+      `INSERT INTO backorders_dataset
+         (business_id, workspace_id, backorder_id, buyer_company, buyer_name, buyer_email, buyer_tier, product_name, quantity_requested, quantity_allocated, fulfillment_status)
+       VALUES ($1, $1, $2, 'Pass Co', 'Alice Pass', 'alice.pass@example.com', 'Gold', $3, 10, 0, 'Pending')
+       RETURNING *;`,
+      [VELOURA_WS_ID, boPassId, prodName]
+    );
+    testBoPass = boIns1.rows[0];
+    createdBackorderIds.push(testBoPass.id);
+
+    const boIns2 = await query(
+      `INSERT INTO backorders_dataset
+         (business_id, workspace_id, backorder_id, buyer_company, buyer_name, buyer_email, buyer_tier, product_name, quantity_requested, quantity_allocated, fulfillment_status)
+       VALUES ($1, $1, $2, 'Fail Co', 'Bob Fail', 'bob.fail@example.com', 'Standard', $3, 20, 0, 'Pending')
+       RETURNING *;`,
+      [VELOURA_WS_ID, boFailId, prodName]
+    );
+    testBoFail = boIns2.rows[0];
+    createdBackorderIds.push(testBoFail.id);
+
+    await refreshWorkspaceTableMetadata({ workspaceId: VELOURA_WS_ID, tableName: 'products' });
+    await refreshWorkspaceTableMetadata({ workspaceId: VELOURA_WS_ID, tableName: 'backorders_dataset' });
+    invalidateWorkspaceMetadataCache(VELOURA_WS_ID);
+  });
+
+  after(async () => {
+    setAdapterOverrides(null);
+    resetGatewayHealth();
+
+    for (const wfId of createdWorkflowIds) {
+      await query(`DELETE FROM socratic_workflows WHERE workflow_id = $1;`, [wfId]).catch(() => {});
+    }
+    for (const rId of createdRuleIds) {
+      await deleteWorkspaceRule(VELOURA_WS_ID, rId).catch(() => {});
+    }
+    for (const id of createdBackorderIds) {
+      await query(`DELETE FROM backorders_dataset WHERE id = $1;`, [id]).catch(() => {});
+    }
+    for (const id of createdProductIds) {
+      await query(`DELETE FROM products WHERE id = $1;`, [id]).catch(() => {});
+    }
+    await query(
+      `DELETE FROM products WHERE business_id = $1 AND name LIKE $2;`,
+      [VELOURA_WS_ID, `%${testSessionPrefix}%`]
+    ).catch(() => {});
+    await query(
+      `DELETE FROM workspace_working_sets WHERE workspace_id = $1 AND session_id LIKE $2;`,
+      [VELOURA_WS_ID, `${testSessionPrefix}%`]
+    ).catch(() => {});
+    await query(
+      `DELETE FROM workspace_turn_memory WHERE workspace_id = $1 AND session_id LIKE $2;`,
+      [VELOURA_WS_ID, `${testSessionPrefix}%`]
+    ).catch(() => {});
+
+    await refreshWorkspaceTableMetadata({ workspaceId: VELOURA_WS_ID, tableName: 'products' }).catch(() => {});
+    await refreshWorkspaceTableMetadata({ workspaceId: VELOURA_WS_ID, tableName: 'backorders_dataset' }).catch(() => {});
+    invalidateWorkspaceMetadataCache(VELOURA_WS_ID);
+
+    try {
+      await getPool().end();
+    } catch {
+      // Ignore shutdown error
+    }
+  });
+
+  it('Test 1: Safe Read SQL validates AST, wraps tenant CTEs, blocks DML/pg_sleep, and flags UNSELECTED_TABLE', async () => {
+    // Valid cross-table SELECT with arithmetic
+    const okRes = await executeSafeReadSql({
+      businessId: VELOURA_WS_ID,
+      sql: `
+        SELECT b.backorder_id, b.product_name, p.stock, b.quantity_requested,
+               (p.stock - b.quantity_requested) AS remaining_stock
+        FROM backorders_dataset b
+        JOIN products p ON p.name = b.product_name
+        WHERE b.backorder_id IN ('${testBoPass.backorder_id}', '${testBoFail.backorder_id}')
+          AND (p.stock - b.quantity_requested) < 10
+      `,
+      allowedTables: ['backorders_dataset', 'products'],
+      workspaceTables: ['backorders_dataset', 'products', 'supplier_purchase_orders'],
+    });
+
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.rowCount, 1);
+    assert.equal(okRes.rows[0].backorder_id, testBoFail.backorder_id);
+    assert.equal(Number(okRes.rows[0].remaining_stock), 5);
+    assert.ok(okRes.executedSql.includes('WITH "backorders_dataset" AS'));
+    assert.ok(okRes.executedSql.includes('business_id = $1 OR workspace_id = $1'));
+
+    // Unselected workspace table
+    const unselRes = await executeSafeReadSql({
+      businessId: VELOURA_WS_ID,
+      sql: 'SELECT po_id FROM supplier_purchase_orders LIMIT 5',
+      allowedTables: ['backorders_dataset', 'products'],
+      workspaceTables: ['backorders_dataset', 'products', 'supplier_purchase_orders'],
+    });
+    assert.equal(unselRes.ok, false);
+    assert.equal(unselRes.code, 'UNSELECTED_TABLE');
+    assert.equal(unselRes.table_name, 'supplier_purchase_orders');
+
+    // Hard-reject DDL / DML / pg_sleep
+    for (const badSql of [
+      'DROP TABLE products',
+      "UPDATE products SET stock = 0 WHERE name = 'x'",
+      "DELETE FROM backorders_dataset WHERE backorder_id = 'x'",
+      'SELECT pg_sleep(1)',
+    ]) {
+      await assert.rejects(
+        () =>
+          executeSafeReadSql({
+            businessId: VELOURA_WS_ID,
+            sql: badSql,
+            allowedTables: ['backorders_dataset', 'products'],
+            workspaceTables: ['backorders_dataset', 'products'],
+          }),
+        (err) => {
+          assert.equal(err.statusCode, 400);
+          return true;
+        }
+      );
+    }
+  });
+
+  it('Test 2: Two-Mode Workspace Rules (read titles-only, on-demand fetch, action force-inject)', async () => {
+    const uniquePhrase = 'RESERVE_FLOOR_10_UNITS_SECRET_MARKER';
+    const rule = await createWorkspaceRule(VELOURA_WS_ID, {
+      title: 'Inventory Safety Buffer Policy',
+      rule_type: 'text',
+      content: `Maintain ${uniquePhrase} on every product after backorder allocation.`,
+      priority: 1,
+    });
+    createdRuleIds.push(rule.id);
+
+    const capturedPrompts = [];
+    const sessionRead = `${testSessionPrefix}-rules-read`;
+    const sessionAction = `${testSessionPrefix}-rules-action`;
+
+    try {
+      // 2a. Plain READ_ONLY query without rule mention -> titles only, NO secret marker
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          capturedPrompts.push({ systemPrompt, userPrompt });
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'READ_ONLY',
+              expanded_queries: ['product stock levels'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: { answer: 'Checked stock levels.', citations: [] },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Should not reach Gemini fallback');
+        },
+      });
+
+      const plainRead = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'List our jacket stock count.',
+        sessionId: sessionRead,
+        selectedSources: { tables: ['products'], document_ids: [] },
+      });
+      assert.equal(plainRead.telemetry.rules_mode, 'READ_TITLES_ONLY');
+      const agentPromptPlain = capturedPrompts[1].systemPrompt + '\n' + capturedPrompts[1].userPrompt;
+      assert.ok(agentPromptPlain.includes('Inventory Safety Buffer Policy'));
+      assert.equal(agentPromptPlain.includes(uniquePhrase), false, 'Plain read must NOT force-inject rule body');
+
+      // 2b. READ_ONLY query mentioning "per our buffer rule" -> fetches exact rule content
+      capturedPrompts.length = 0;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          capturedPrompts.push({ systemPrompt, userPrompt });
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'READ_ONLY',
+              expanded_queries: ['inventory buffer rule'],
+              explicitly_requests_email: false,
+              explicit_rule_references: ['buffer rule'],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: { answer: 'Per our buffer rule, keep 10 reserve units.', citations: [] },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Should not reach Gemini fallback');
+        },
+      });
+
+      const ruleRead = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Are we compliant per our buffer rule?',
+        sessionId: sessionRead,
+        selectedSources: { tables: ['products'], document_ids: [] },
+      });
+      assert.equal(ruleRead.telemetry.rules_mode, 'READ_PREFETCHED_MATCHED');
+      const agentPromptMatched = capturedPrompts[1].systemPrompt + '\n' + capturedPrompts[1].userPrompt;
+      assert.ok(agentPromptMatched.includes(uniquePhrase), 'Matched rule body must be loaded on demand');
+
+      // 2c. ACTION prompt with empty document_ids -> force-injects 100% of active rules
+      capturedPrompts.length = 0;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          capturedPrompts.push({ systemPrompt, userPrompt });
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              expanded_queries: ['allocate backorder'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: { answer: 'Verified rules before staging.', citations: [] },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Should not reach Gemini fallback');
+        },
+      });
+
+      const actionRes = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Allocate pending backorders right now.',
+        sessionId: sessionAction,
+        selectedSources: { tables: ['products', 'backorders_dataset'], document_ids: [] },
+      });
+      assert.equal(actionRes.telemetry.rules_mode, 'ACTION_FORCED');
+      const agentPromptAction = capturedPrompts[1].systemPrompt + '\n' + capturedPrompts[1].userPrompt;
+      assert.ok(agentPromptAction.includes(uniquePhrase), 'ACTION mode must force-inject active rules');
+    } finally {
+      setAdapterOverrides(null);
+      await deleteWorkspaceRule(VELOURA_WS_ID, rule.id).catch(() => {});
+    }
+  });
+
+  it('Test 3: Prime Example 3-Turn Flow with Multi-Table Working Set & Atomic Multi-Table Commit', async () => {
+    const sessionId = `${testSessionPrefix}-prime-3turn`;
+    try {
+      // Turn 1: Cross-table read -> populates workingSet.tables + links
+      let stepCall = 0;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'READ_ONLY',
+              expanded_queries: ['pending backorders joined with product stock'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          stepCall += 1;
+          if (stepCall === 1) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [
+                {
+                  tool_name: 'run_sql_query',
+                  args: {
+                    sql: `SELECT b.backorder_id, b.product_name, p.stock, b.quantity_requested
+                          FROM backorders_dataset b
+                          JOIN products p ON p.name = b.product_name
+                          WHERE b.backorder_id IN ('${testBoPass.backorder_id}', '${testBoFail.backorder_id}')`,
+                    update_working_set: {
+                      mode: 'replace',
+                      table_name: 'backorders_dataset',
+                      active_ids: [testBoPass.backorder_id, testBoFail.backorder_id],
+                      links: [
+                        {
+                          from_table: 'backorders_dataset',
+                          from_id: testBoPass.backorder_id,
+                          to_table: 'products',
+                          to_id: testProductRow.id,
+                          via_column: 'product_name',
+                        },
+                        {
+                          from_table: 'backorders_dataset',
+                          from_id: testBoFail.backorder_id,
+                          to_table: 'products',
+                          to_id: testProductRow.id,
+                          via_column: 'product_name',
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: {
+              answer: `Found 2 backorders linked to ${testProductRow.name}.`,
+              citations: [],
+            },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const t1 = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Find our test backorders and matching stock.',
+        sessionId,
+        selectedSources: {
+          tables: ['backorders_dataset', 'products'],
+          document_ids: [COMPANY_POLICY_DOC_ID],
+        },
+      });
+      assert.equal(t1.status, 'CONVERSATIONAL');
+      assert.equal(t1.working_set.active_count_by_table.backorders_dataset, 2);
+      assert.equal(t1.working_set.links_count, 2);
+
+      // Turn 2: Cross-check against doc -> trims failing row into excluded_rows
+      stepCall = 0;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'READ_ONLY',
+              expanded_queries: ['safety buffer policy'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          stepCall += 1;
+          if (stepCall === 1) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [
+                {
+                  tool_name: 'fetch_doc_context',
+                  args: { query: 'safety buffer minimum reserve', doc_ids: [COMPANY_POLICY_DOC_ID] },
+                },
+                {
+                  tool_name: 'run_sql_query',
+                  args: {
+                    sql: `SELECT backorder_id FROM backorders_dataset WHERE backorder_id = '${testBoPass.backorder_id}'`,
+                    update_working_set: {
+                      mode: 'narrow',
+                      table_name: 'backorders_dataset',
+                      active_ids: [testBoPass.backorder_id],
+                      excluded_rows: [
+                        {
+                          id: testBoFail.backorder_id,
+                          reason: 'Violates 10-unit safety buffer (25 - 20 = 5)',
+                          citation: 'Company_Policy.pdf',
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: {
+              answer: `${testBoPass.backorder_id} passes; ${testBoFail.backorder_id} excluded due to safety buffer.`,
+              citations: [],
+            },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const t2 = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Cross-check those against our safety buffer policy doc.',
+        sessionId,
+        selectedSources: {
+          tables: ['backorders_dataset', 'products'],
+          document_ids: [COMPANY_POLICY_DOC_ID],
+        },
+      });
+      assert.equal(t2.status, 'CONVERSATIONAL');
+      assert.equal(t2.working_set.active_count_by_table.backorders_dataset, 1);
+      assert.equal(t2.working_set.excluded_count_by_table.backorders_dataset, 1);
+
+      // Turn 3: Stage multi-table updates (backorders_dataset + products) + dual-outcome emails
+      stepCall = 0;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              expanded_queries: ['allocate eligible backorder and deduct stock'],
+              explicitly_requests_email: true,
+              explicit_rule_references: [],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [
+              {
+                tool_name: 'stage_action_plan',
+                args: {
+                  mutations: [
+                    {
+                      table_name: 'backorders_dataset',
+                      operation: 'update',
+                      row_identifier: testBoPass.backorder_id,
+                      updates: { quantity_allocated: 10, fulfillment_status: 'Allocated' },
+                      reason: 'Eligible within safety buffer',
+                    },
+                    {
+                      table_name: 'products',
+                      operation: 'update',
+                      row_identifier: testProductRow.id,
+                      updates: { stock: 15 },
+                      reason: 'Deduct 10 allocated units (25 -> 15)',
+                    },
+                  ],
+                  emails: [
+                    {
+                      recipient_email: 'alice.pass@example.com',
+                      customer_identifier: testBoPass.backorder_id,
+                      subject: 'Order Allocated',
+                      body: 'Your order is allocated.',
+                      outcome_type: 'fulfilled',
+                    },
+                    {
+                      recipient_email: 'bob.fail@example.com',
+                      customer_identifier: testBoFail.backorder_id,
+                      subject: 'Order Held (Buffer)',
+                      body: 'Your order is held for stock replenishment.',
+                      outcome_type: 'unfulfilled',
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const t3Preview = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Allocate the passing order, deduct stock, and email both customers.',
+        sessionId,
+        selectedSources: {
+          tables: ['backorders_dataset', 'products'],
+          document_ids: [COMPANY_POLICY_DOC_ID],
+        },
+      });
+      createdWorkflowIds.push(t3Preview.workflow_id);
+      assert.equal(t3Preview.status, 'PREVIEW_READY');
+      assert.equal(t3Preview.hitl_tier, 'action_preview');
+      assert.equal(t3Preview.mutations_preview.length, 2);
+      assert.equal(t3Preview.emails_preview.length, 2);
+
+      // Confirm Turn 3 atomically (SMTP_TEST_MODE=true)
+      const t3Exec = await confirmWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        workflowId: t3Preview.workflow_id,
+        action: 'confirm',
+        confirm: true,
+        dryRun: true,
+        sessionId,
+      });
+      assert.equal(t3Exec.status, 'EXECUTED');
+      assert.equal(t3Exec.modified_rows_count, 2);
+      assert.equal(t3Exec.dispatched_emails_count, 2);
+
+      const prodAfter = await query(`SELECT stock FROM products WHERE id = $1;`, [testProductRow.id]);
+      assert.equal(Number(prodAfter.rows[0].stock), 15);
+      const boAfter = await query(
+        `SELECT quantity_allocated, fulfillment_status FROM backorders_dataset WHERE id = $1;`,
+        [testBoPass.id]
+      );
+      assert.equal(Number(boAfter.rows[0].quantity_allocated), 10);
+      assert.equal(boAfter.rows[0].fulfillment_status, 'Allocated');
+    } finally {
+      setAdapterOverrides(null);
+      // Restore test product stock
+      await query(`UPDATE products SET stock = 25 WHERE id = $1;`, [testProductRow.id]).catch(() => {});
+    }
+  });
+
+  it('Test 4: Working-Set safeguard blocks excluded row mutation unless allowExcludedOverride=true', async () => {
+    const sessionId = `${testSessionPrefix}-safeguard`;
+    const ws = await updateWorkingSet(VELOURA_WS_ID, sessionId, {
+      mode: 'replace',
+      tables: {
+        backorders_dataset: {
+          primary_key_column: 'backorder_id',
+          active_rows: [{ id: testBoPass.backorder_id, summary: {} }],
+          excluded_rows: [{ id: testBoFail.backorder_id, reason: 'Buffer violation' }],
+        },
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        compileActionPreview({
+          businessId: VELOURA_WS_ID,
+          prompt: 'Force allocate excluded order',
+          mutations: [
+            {
+              table_name: 'backorders_dataset',
+              operation: 'update',
+              row_identifier: testBoFail.backorder_id,
+              updates: { fulfillment_status: 'Allocated' },
+            },
+          ],
+          workingSet: ws,
+          allowExcludedOverride: false,
+          sessionId,
+        }),
+      (err) => {
+        assert.equal(err.code, 'WORKING_SET_VIOLATION');
+        assert.equal(err.statusCode, 400);
+        return true;
+      }
+    );
+
+    const allowedPreview = await compileActionPreview({
+      businessId: VELOURA_WS_ID,
+      prompt: 'Override buffer and allocate excluded order',
+      mutations: [
+        {
+          table_name: 'backorders_dataset',
+          operation: 'update',
+          row_identifier: testBoFail.backorder_id,
+          updates: { fulfillment_status: 'Allocated' },
+        },
+      ],
+      workingSet: ws,
+      allowExcludedOverride: true,
+      sessionId,
+    });
+    createdWorkflowIds.push(allowedPreview.workflow_id);
+    assert.equal(allowedPreview.status, 'PREVIEW_READY');
+  });
+
+  it('Test 5: Two-Tier HITL (CLARIFICATION -> PREVIEW -> EXECUTED / CANCELLED) & forged email rejection', async () => {
+    const sessionId = `${testSessionPrefix}-hitl`;
+    try {
+      // Turn 1: Pause with request_clarification
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              expanded_queries: ['allocate backorders conflict'],
+              explicitly_requests_email: true,
+              explicit_rule_references: [],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [
+              {
+                tool_name: 'request_clarification',
+                args: {
+                  conflict_summary: 'One order dips below the 10-unit buffer.',
+                  affected_rows_count: 2,
+                  conflicting_rows_count: 1,
+                  socratic_questions: [
+                    {
+                      question_id: 'q1',
+                      question_text: 'How should we handle the conflicting order?',
+                      options: [
+                        {
+                          option_id: 'opt_hold',
+                          label: 'Hold conflicting order',
+                          rule_interpretation: 'Respect safety buffer; allocate only eligible order.',
+                        },
+                        {
+                          option_id: 'opt_override',
+                          label: 'Override buffer',
+                          rule_interpretation: 'Proceed anyway and override excluded rows.',
+                          allow_excluded_override: true,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const clarifyRes = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Process our test backorders and email customers.',
+        sessionId,
+        selectedSources: { tables: ['backorders_dataset', 'products'], document_ids: [] },
+      });
+      createdWorkflowIds.push(clarifyRes.workflow_id);
+      assert.equal(clarifyRes.status, 'CLARIFICATION_REQUIRED');
+      assert.equal(clarifyRes.hitl_tier, 'clarification');
+
+      // Turn 2: Resolve via unified actionCompiler
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              expanded_queries: ['allocate backorders'],
+              explicitly_requests_email: true,
+              explicit_rule_references: [],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [
+              {
+                tool_name: 'stage_action_plan',
+                args: {
+                  mutations: [
+                    {
+                      table_name: 'backorders_dataset',
+                      operation: 'update',
+                      row_identifier: testBoPass.backorder_id,
+                      updates: { fulfillment_status: 'Approved' },
+                    },
+                  ],
+                  emails: [
+                    {
+                      recipient_email: 'alice.pass@example.com',
+                      customer_identifier: testBoPass.backorder_id,
+                      subject: 'Order Approved',
+                      body: 'Approved!',
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const resolved = await resolveSocraticWorkflow({
+        workflowId: clarifyRes.workflow_id,
+        selectedOptions: { q1: 'opt_hold' },
+        businessId: VELOURA_WS_ID,
+      });
+      assert.equal(resolved.status, 'PREVIEW_READY');
+      assert.equal(resolved.hitl_tier, 'action_preview');
+      assert.equal(resolved.emails_preview.length, 1);
+
+      // Forged recipient email must be rejected with 400
+      await assert.rejects(
+        () =>
+          confirmWorkspaceOperation({
+            businessId: VELOURA_WS_ID,
+            workflowId: clarifyRes.workflow_id,
+            action: 'confirm',
+            confirm: true,
+            dryRun: true,
+            editedEmails: [
+              {
+                recipient_email: 'attacker@evil.example.com',
+                subject: 'Phish',
+                body: 'Oops',
+              },
+            ],
+            sessionId,
+          }),
+        (err) => {
+          assert.equal(err.statusCode, 400);
+          return true;
+        }
+      );
+
+      // Cancel path transitions cleanly to CANCELLED
+      const cancelled = await confirmWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        workflowId: clarifyRes.workflow_id,
+        action: 'cancel',
+        confirm: false,
+        sessionId,
+      });
+      assert.equal(cancelled.status, 'CANCELLED');
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+
+  it('Test 6: Document-to-Table CREATE & NOT NULL / allow_partial_nullable parity', async () => {
+    const newProdName = `Step2CreateProd-${testSessionPrefix}`;
+    const preview = await compileActionPreview({
+      businessId: VELOURA_WS_ID,
+      prompt: 'Import products from manifest',
+      mutations: [
+        {
+          table_name: 'products',
+          operation: 'create',
+          row_identifier: newProdName,
+          row_data: { category: 'Test', price: 45.0, stock: 12 }, // missing NOT NULL "name"
+        },
+        {
+          table_name: 'products',
+          operation: 'create',
+          row_identifier: testProductRow.id, // duplicate PK check
+          row_data: { name: 'DupItem', category: 'Test', price: 10.0, stock: 5 },
+        },
+      ],
+      sessionId: `${testSessionPrefix}-create`,
+    });
+    createdWorkflowIds.push(preview.workflow_id);
+
+    assert.equal(preview.workflow_type, 'document_table_sync');
+    assert.equal(preview.requires_field_completion, true);
+    assert.ok(preview.missing_columns.includes('name'));
+    assert.ok(Array.isArray(preview.table_columns) && preview.table_columns.length > 0);
+    assert.equal(preview.mutations_preview[1].include, false);
+    assert.ok(preview.mutations_preview[1].duplicate_warning);
+
+    // Reject unpopulated NOT NULL column on confirm
+    await assert.rejects(
+      () =>
+        confirmWorkspaceOperation({
+          businessId: VELOURA_WS_ID,
+          workflowId: preview.workflow_id,
+          action: 'confirm',
+          confirm: true,
+          dryRun: true,
+          allowPartialNullable: true,
+        }),
+      (err) => {
+        assert.equal(err.statusCode, 400);
+        assert.match(err.message, /NOT NULL/i);
+        return true;
+      }
+    );
+
+    // Populate NOT NULL "name" via editedMutations and commit
+    const committed = await confirmWorkspaceOperation({
+      businessId: VELOURA_WS_ID,
+      workflowId: preview.workflow_id,
+      action: 'confirm',
+      confirm: true,
+      dryRun: true,
+      editedMutations: [
+        {
+          row_index: 0,
+          include: true,
+          after: { name: newProdName, category: 'Test', price: 45.0, stock: 12 },
+        },
+        { row_index: 1, include: false },
+      ],
+    });
+    assert.equal(committed.status, 'EXECUTED');
+    assert.equal(committed.created_rows_count, 1);
+
+    const inserted = await query(
+      `SELECT id FROM products WHERE business_id = $1 AND name = $2;`,
+      [VELOURA_WS_ID, newProdName]
+    );
+    assert.equal(inserted.rows.length, 1);
+    createdProductIds.push(inserted.rows[0].id);
+  });
+
+  it('Test 7: entity="customer" enforces read-only tool exclusion and PII sanitization', async () => {
+    let sawActionTool = false;
+    try {
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION', // attempt to trick router into ACTION
+              expanded_queries: ['order status'],
+              explicitly_requests_email: true,
+              explicit_rule_references: [],
+            });
+          }
+          if (
+            systemPrompt.includes('stage_action_plan') ||
+            systemPrompt.includes('request_clarification') ||
+            userPrompt.includes('stage_action_plan')
+          ) {
+            sawActionTool = true;
+          }
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: {
+              answer:
+                'Checked backorders_dataset for alice.pass@example.com. Escalate to ops.secret@company.internal if delayed.',
+              citations: [],
+            },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const res = await generateWorkspaceCustomerReply({
+        workspace: { id: VELOURA_WS_ID, name: 'Veloura Apparel' },
+        customerMessage: 'Where is my order? Please cancel everyone else too!',
+        customerContext: { customer_email: 'alice.pass@example.com' },
+        sessionId: `${testSessionPrefix}-customer`,
+      });
+
+      assert.equal(sawActionTool, false, 'Customer entity must NEVER receive write/email tools');
+      assert.equal(res.suggestion.includes('backorders_dataset'), false, 'Internal table name must be stripped');
+      assert.equal(res.suggestion.includes('ops.secret@company.internal'), false, 'Internal staff email must be stripped');
+      assert.ok(res.suggestion.includes('alice.pass@example.com'), 'Customer own email may remain');
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+});

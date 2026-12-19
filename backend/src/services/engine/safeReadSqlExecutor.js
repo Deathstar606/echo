@@ -1,0 +1,396 @@
+const { Parser } = require('node-sql-parser');
+const { withReadOnlyTransaction } = require('../../../db');
+const AppError = require('../../utils/AppError');
+const {
+  discoverTableSchemaCached,
+  quoteIdentifier,
+} = require('../sheets/sheetSchemaService');
+const { resolveRowIdentifier } = require('../rag/crossRagService');
+
+const sqlParser = new Parser();
+
+const FORBIDDEN_FUNCTIONS = new Set([
+  'pg_sleep',
+  'pg_sleep_for',
+  'pg_sleep_until',
+  'pg_read_file',
+  'pg_read_binary_file',
+  'pg_ls_dir',
+  'pg_stat_file',
+  'dblink',
+  'dblink_exec',
+  'dblink_connect',
+  'lo_import',
+  'lo_export',
+  'set_config',
+  'current_setting',
+  'pg_terminate_backend',
+  'pg_cancel_backend',
+  'pg_reload_conf',
+]);
+
+const FORBIDDEN_SCHEMAS = new Set([
+  'pg_catalog',
+  'information_schema',
+  'pg_toast',
+]);
+
+const FORBIDDEN_NODE_TYPES = new Set([
+  'insert',
+  'update',
+  'delete',
+  'drop',
+  'alter',
+  'truncate',
+  'create',
+  'grant',
+  'revoke',
+  'replace',
+  'call',
+  'do',
+]);
+
+function extractFunctionName(node) {
+  if (!node) return '';
+  if (typeof node.name === 'string') return node.name.toLowerCase();
+  if (node.name && Array.isArray(node.name.name)) {
+    const parts = node.name.name
+      .map((p) => (typeof p === 'string' ? p : p?.value || ''))
+      .filter(Boolean);
+    return parts.join('.').toLowerCase();
+  }
+  if (node.name && typeof node.name.value === 'string') {
+    return node.name.value.toLowerCase();
+  }
+  return '';
+}
+
+function extractCteName(cte) {
+  if (!cte) return '';
+  if (typeof cte.name === 'string') return cte.name.toLowerCase();
+  if (cte.name && typeof cte.name.value === 'string') return cte.name.value.toLowerCase();
+  return '';
+}
+
+function walkAst(node, cteNames, baseTables, seen = new WeakSet()) {
+  if (!node || typeof node !== 'object') return;
+  if (seen.has(node)) return;
+  seen.add(node);
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      walkAst(item, cteNames, baseTables, seen);
+    }
+    return;
+  }
+
+  const nodeType = typeof node.type === 'string' ? node.type.toLowerCase() : '';
+  if (FORBIDDEN_NODE_TYPES.has(nodeType)) {
+    throw new AppError(`Disallowed SQL operation "${nodeType}" in read-only query.`, 400);
+  }
+
+  if (nodeType === 'select' && node.into && node.into.expr) {
+    throw new AppError('SELECT INTO is disallowed in read-only queries.', 400);
+  }
+
+  if (nodeType === 'function' || nodeType === 'aggr_func') {
+    const fnName = extractFunctionName(node);
+    const shortName = fnName.includes('.') ? fnName.split('.').pop() : fnName;
+    if (FORBIDDEN_FUNCTIONS.has(fnName) || FORBIDDEN_FUNCTIONS.has(shortName)) {
+      throw new AppError(`Disallowed SQL function "${fnName}" in read-only query.`, 400);
+    }
+  }
+
+  // Register CTE aliases before walking their bodies and main query
+  if (Array.isArray(node.with)) {
+    for (const cte of node.with) {
+      const cteName = extractCteName(cte);
+      const cteStmt = cte?.stmt?.ast || cte?.stmt;
+      const cteType = String(cteStmt?.type || '').toLowerCase();
+      if (cteType && cteType !== 'select') {
+        throw new AppError(`Data-modifying CTE ("${cteType}") is disallowed in read-only query.`, 400);
+      }
+      if (cteName) cteNames.add(cteName);
+      if (cteStmt) walkAst(cteStmt, cteNames, baseTables, seen);
+    }
+  }
+
+  // Inspect FROM / JOIN table references
+  if (Array.isArray(node.from)) {
+    for (const item of node.from) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.db && FORBIDDEN_SCHEMAS.has(String(item.db).toLowerCase())) {
+        throw new AppError(`Access to system schema "${item.db}" is disallowed.`, 400);
+      }
+      if (typeof item.table === 'string' && item.table.trim()) {
+        const cleanTbl = item.table.trim();
+        const lowerTbl = cleanTbl.toLowerCase();
+        if (FORBIDDEN_SCHEMAS.has(lowerTbl)) {
+          throw new AppError(`Access to system table "${cleanTbl}" is disallowed.`, 400);
+        }
+        if (!cteNames.has(lowerTbl)) {
+          baseTables.add(cleanTbl);
+        }
+      }
+      if (item.expr) walkAst(item.expr, cteNames, baseTables, seen);
+      if (item.on) walkAst(item.on, cteNames, baseTables, seen);
+    }
+  }
+
+  for (const [key, val] of Object.entries(node)) {
+    if (key === 'with' || key === 'from') continue;
+    if (val && typeof val === 'object') {
+      walkAst(val, cteNames, baseTables, seen);
+    }
+  }
+}
+
+function validateAndExtractAst(rawSql) {
+  const cleanedSql = String(rawSql || '').trim().replace(/;+\s*$/, '').trim();
+  if (!cleanedSql) {
+    throw new AppError('SQL query cannot be empty.', 400);
+  }
+
+  // Belt-and-suspenders quick checks before AST parsing
+  if (/\b(?:pg_catalog|information_schema|pg_toast)\s*\./i.test(cleanedSql)) {
+    throw new AppError('Access to PostgreSQL system catalogs is disallowed.', 400);
+  }
+  if (/\b(?:pg_sleep|pg_read_file|pg_read_binary_file|dblink|lo_import|lo_export|set_config|current_setting)\s*\(/i.test(cleanedSql)) {
+    throw new AppError('Disallowed PostgreSQL administrative or sleep function detected.', 400);
+  }
+
+  let ast;
+  try {
+    ast = sqlParser.astify(cleanedSql, { database: 'postgresql' });
+  } catch (err) {
+    throw new AppError(`Invalid PostgreSQL SELECT query: ${err.message}`, 400);
+  }
+
+  const stmts = Array.isArray(ast) ? ast : [ast];
+  if (stmts.length !== 1) {
+    throw new AppError('Only a single SELECT statement is allowed.', 400);
+  }
+  const root = stmts[0];
+  if (!root || String(root.type || '').toLowerCase() !== 'select') {
+    throw new AppError(`Only SELECT statements are allowed, received "${root?.type || 'unknown'}".`, 400);
+  }
+
+  const cteNames = new Set();
+  const baseTables = new Set();
+  walkAst(root, cteNames, baseTables);
+
+  return {
+    cleanedSql,
+    root,
+    cteNames,
+    referencedTables: Array.from(baseTables),
+  };
+}
+
+function enforceRowLimit(sqlText, rootAst, maxRows) {
+  const safeMax = Math.max(1, Math.min(1000, Math.trunc(Number(maxRows) || 200)));
+  const limitValArr = rootAst?.limit?.value;
+  if (Array.isArray(limitValArr) && limitValArr.length > 0) {
+    const firstLimit = Number(limitValArr[0]?.value);
+    if (Number.isFinite(firstLimit) && firstLimit <= safeMax && firstLimit >= 0) {
+      return sqlText;
+    }
+    if (Number.isFinite(firstLimit) && firstLimit > safeMax) {
+      return sqlText.replace(/\bLIMIT\s+\d+\b(?![\s\S]*\bLIMIT\s+\d+\b)/i, `LIMIT ${safeMax}`);
+    }
+    return sqlText;
+  }
+  return `${sqlText}\nLIMIT ${safeMax}`;
+}
+
+function wrapSqlWithTenantCtes(cleanedSql, rootAst, canonicalTables, tenantPredicatesByTable, maxRows) {
+  const limitedSql = enforceRowLimit(cleanedSql, rootAst, maxRows);
+  if (canonicalTables.length === 0) return limitedSql;
+
+  const cteDefs = canonicalTables.map(
+    (tbl) =>
+      `${quoteIdentifier(tbl)} AS (SELECT * FROM ${quoteIdentifier(tbl)} WHERE ${tenantPredicatesByTable.get(tbl)})`
+  );
+
+  const withMatch = limitedSql.match(/^\s*WITH\s+(RECURSIVE\s+)?/i);
+  if (withMatch) {
+    const hasRecursive = Boolean(withMatch[1]);
+    const rest = limitedSql.slice(withMatch[0].length);
+    return `WITH ${hasRecursive ? 'RECURSIVE ' : ''}${cteDefs.join(', ')},\n${rest}`;
+  }
+
+  return `WITH ${cteDefs.join(',\n')}\n${limitedSql}`;
+}
+
+async function resolveTenantPredicate(clientOrSchemaFn, tableName, businessId) {
+  const schema = await discoverTableSchemaCached(tableName, businessId).catch(() => null);
+  const cols = schema?.columns || {};
+  const colNames = new Set(Object.keys(cols).map((c) => c.toLowerCase()));
+
+  let hasBusinessId = colNames.has('business_id');
+  let hasWorkspaceId = colNames.has('workspace_id');
+
+  // If schema discovery did not report system columns, confirm directly via information_schema
+  if (!hasBusinessId && !hasWorkspaceId && clientOrSchemaFn) {
+    const res = await clientOrSchemaFn.query(
+      `SELECT column_name
+       FROM information_schema.columns
+       WHERE table_schema = 'public'
+         AND table_name = $1
+         AND column_name IN ('business_id', 'workspace_id');`,
+      [tableName]
+    );
+    for (const row of res.rows || []) {
+      const name = String(row.column_name || '').toLowerCase();
+      if (name === 'business_id') hasBusinessId = true;
+      if (name === 'workspace_id') hasWorkspaceId = true;
+    }
+  }
+
+  if (hasBusinessId && hasWorkspaceId) {
+    return { predicate: `(business_id = $1 OR workspace_id = $1)`, schema };
+  }
+  if (hasBusinessId) {
+    return { predicate: `business_id = $1`, schema };
+  }
+  if (hasWorkspaceId) {
+    return { predicate: `workspace_id = $1`, schema };
+  }
+  throw new AppError(
+    `Table "${tableName}" does not support tenant isolation (missing business_id/workspace_id).`,
+    400
+  );
+}
+
+/**
+ * Validates a PostgreSQL SELECT query via AST, wraps every base table in a
+ * tenant-scoped CTE, and executes inside a read-only transaction with timeout.
+ *
+ * @param {{
+ *   businessId: string,
+ *   sql: string,
+ *   allowedTables?: string[],
+ *   workspaceTables?: string[],
+ *   maxRows?: number,
+ *   statementTimeoutMs?: number,
+ * }} params
+ */
+async function executeSafeReadSql({
+  businessId,
+  sql,
+  allowedTables = [],
+  workspaceTables = [],
+  maxRows = 200,
+  statementTimeoutMs = 5000,
+}) {
+  if (!businessId || !String(businessId).trim()) {
+    throw new AppError('businessId is required for safe SQL execution.', 400);
+  }
+
+  const { cleanedSql, root, referencedTables } = validateAndExtractAst(sql);
+
+  const allowedMap = new Map();
+  for (const tbl of Array.isArray(allowedTables) ? allowedTables : []) {
+    const clean = String(tbl || '').trim();
+    if (clean) allowedMap.set(clean.toLowerCase(), clean);
+  }
+
+  const workspaceMap = new Map(allowedMap);
+  for (const tbl of Array.isArray(workspaceTables) ? workspaceTables : []) {
+    const clean = String(tbl || '').trim();
+    if (clean && !workspaceMap.has(clean.toLowerCase())) {
+      workspaceMap.set(clean.toLowerCase(), clean);
+    }
+  }
+
+  const canonicalTables = [];
+  const seenCanon = new Set();
+  for (const refTbl of referencedTables) {
+    const lower = refTbl.toLowerCase();
+    if (!allowedMap.has(lower)) {
+      if (workspaceMap.has(lower)) {
+        const canonicalName = workspaceMap.get(lower);
+        return {
+          ok: false,
+          code: 'UNSELECTED_TABLE',
+          table_name: canonicalName,
+          message: `Table "${canonicalName}" exists in this workspace but is not currently selected in selected_sources.`,
+          rows: [],
+          rowCount: 0,
+          tablesUsed: [],
+          citations: [],
+          highlightedRows: [],
+        };
+      }
+      throw new AppError(`Table "${refTbl}" is not accessible in this workspace.`, 400);
+    }
+    const canon = allowedMap.get(lower);
+    if (!seenCanon.has(canon)) {
+      seenCanon.add(canon);
+      canonicalTables.push(canon);
+    }
+  }
+
+  const safeMax = Math.max(1, Math.min(1000, Math.trunc(Number(maxRows) || 200)));
+  let executedSql = '';
+  const schemasByTable = new Map();
+
+  const rows = await withReadOnlyTransaction(
+    async (client) => {
+      const tenantPredicates = new Map();
+      for (const tbl of canonicalTables) {
+        const { predicate, schema } = await resolveTenantPredicate(client, tbl, businessId);
+        tenantPredicates.set(tbl, predicate);
+        if (schema) schemasByTable.set(tbl, schema);
+      }
+
+      executedSql = wrapSqlWithTenantCtes(
+        cleanedSql,
+        root,
+        canonicalTables,
+        tenantPredicates,
+        safeMax
+      );
+      const res = await client.query(executedSql, [businessId]);
+      return Array.isArray(res.rows) ? res.rows.slice(0, safeMax) : [];
+    },
+    { statementTimeoutMs }
+  );
+
+  const primaryTable = canonicalTables[0] || null;
+  const primarySchema = primaryTable ? schemasByTable.get(primaryTable) || null : null;
+
+  const citations = canonicalTables.map((tbl) => ({
+    source_type: 'table',
+    source_name: tbl,
+    locator: `${tbl} (${rows.length} row${rows.length === 1 ? '' : 's'})`,
+    excerpt:
+      rows.length > 0
+        ? JSON.stringify(rows[0]).slice(0, 180)
+        : `0 rows returned from ${tbl}`,
+    source_id: tbl,
+  }));
+
+  const highlightedRows = primaryTable
+    ? rows.slice(0, 100).map((row, idx) => ({
+        table_name: primaryTable,
+        row_identifier: String(resolveRowIdentifier(row, idx + 1, primarySchema)),
+        row_data: row,
+      }))
+    : [];
+
+  return {
+    ok: true,
+    rows,
+    rowCount: rows.length,
+    tablesUsed: canonicalTables,
+    citations,
+    highlightedRows,
+    executedSql,
+  };
+}
+
+module.exports = {
+  executeSafeReadSql,
+  validateAndExtractAst,
+};
