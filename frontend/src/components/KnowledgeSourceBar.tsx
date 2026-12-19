@@ -18,6 +18,9 @@ import {
   Trash2,
   ChevronDown,
   Search,
+  Eye,
+  EyeOff,
+  ScrollText,
 } from 'lucide-react';
 import type { WorkspaceDocument } from '../../../shared/types/contracts';
 import {
@@ -59,6 +62,17 @@ interface KnowledgeSourceBarProps {
   isBusy: boolean;
   onRefreshDocuments?: () => void;
   syncedTables?: Array<{ entity: string; google_spreadsheet_id?: string; last_synced_at?: string }>;
+  selectedTables?: string[];
+  selectedDocIds?: string[];
+  onToggleTableSelection?: (entity: string) => void;
+  onToggleDocSelection?: (docId: string) => void;
+  onSelectAllSources?: () => void;
+  onClearAllSources?: () => void;
+  onToggleDocumentActive?: (doc: WorkspaceDocument, nextActive: boolean) => Promise<void> | void;
+  togglingDocId?: string | null;
+  ruleDocIds?: Set<string>;
+  activeRulesCount?: number;
+  onOpenRulesDrawer?: () => void;
 }
 
 function extractGoogleDocId(input: string): string {
@@ -91,6 +105,17 @@ export default function KnowledgeSourceBar({
   isBusy,
   onRefreshDocuments,
   syncedTables = [],
+  selectedTables = [],
+  selectedDocIds = [],
+  onToggleTableSelection,
+  onToggleDocSelection,
+  onSelectAllSources,
+  onClearAllSources,
+  onToggleDocumentActive,
+  togglingDocId = null,
+  ruleDocIds,
+  activeRulesCount = 0,
+  onOpenRulesDrawer,
 }: KnowledgeSourceBarProps): React.ReactElement {
   const csvInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
@@ -177,6 +202,23 @@ export default function KnowledgeSourceBar({
       String(doc.filename || '').toLowerCase().includes(q)
     );
   }, [policyDocuments, sourceSearchQuery]);
+
+  const selectedTableSet = useMemo(() => new Set(selectedTables), [selectedTables]);
+  const selectedDocSet = useMemo(() => new Set(selectedDocIds), [selectedDocIds]);
+  const selectedTablesCount = useMemo(
+    () => tableList.filter((t) => selectedTableSet.has(t.entity)).length,
+    [tableList, selectedTableSet]
+  );
+  const selectedDocsCount = useMemo(
+    () =>
+      policyDocuments.filter((doc) => {
+        if (!doc.doc_id || doc.is_active === false) return false;
+        const isRuleDoc = Boolean(doc.is_rule || ruleDocIds?.has(doc.doc_id));
+        if (isRuleDoc) return false;
+        return selectedDocSet.has(doc.doc_id);
+      }).length,
+    [policyDocuments, selectedDocSet, ruleDocIds]
+  );
 
   const handleOpenGoogleDocModal = async () => {
     setShowGoogleDocModal(true);
@@ -307,10 +349,53 @@ export default function KnowledgeSourceBar({
             {tableList.length + policyDocuments.length}
           </span>
         </div>
-        <span className="nlm-panel-submeta">
-          {tableList.length} Table{tableList.length === 1 ? '' : 's'} · {policyDocuments.length} Doc{policyDocuments.length === 1 ? '' : 's'}
-        </span>
+        {onOpenRulesDrawer ? (
+          <button
+            type="button"
+            className="nlm-rules-trigger-btn"
+            onClick={onOpenRulesDrawer}
+            title="Manage Workspace Rules"
+          >
+            <ScrollText size={12} />
+            <span>Rules ({activeRulesCount} active)</span>
+          </button>
+        ) : (
+          <span className="nlm-panel-submeta">
+            {tableList.length} Table{tableList.length === 1 ? '' : 's'} · {policyDocuments.length} Doc{policyDocuments.length === 1 ? '' : 's'}
+          </span>
+        )}
       </div>
+
+      {/* NotebookLM Source Selection Summary Bar */}
+      {(onToggleTableSelection || onToggleDocSelection || onSelectAllSources || onClearAllSources) && (
+        <div className="nlm-selection-bar" aria-label="AI context source selection summary">
+          <span className="nlm-selection-summary">
+            {selectedTablesCount} Table{selectedTablesCount === 1 ? '' : 's'} · {selectedDocsCount} Doc{selectedDocsCount === 1 ? '' : 's'} selected
+          </span>
+          <div className="nlm-selection-actions">
+            {onSelectAllSources && (
+              <button
+                type="button"
+                className="nlm-selection-action-btn"
+                onClick={onSelectAllSources}
+                disabled={isBusy}
+              >
+                Select All
+              </button>
+            )}
+            {onClearAllSources && (
+              <button
+                type="button"
+                className="nlm-selection-action-btn"
+                onClick={onClearAllSources}
+                disabled={isBusy || (selectedTablesCount === 0 && selectedDocsCount === 0)}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Quick Filter Input */}
       <div className="nlm-sources-search-wrap">
@@ -420,11 +505,34 @@ export default function KnowledgeSourceBar({
                       Boolean(activeEntity) &&
                       t.entity.toLowerCase() === activeEntity.toLowerCase();
                     const isSynced = syncedTableMap.has(t.entity.toLowerCase());
+                    const isTableChecked = selectedTableSet.has(t.entity);
                     return (
                       <div
                         key={t.entity}
-                        className={`nlm-source-row is-table ${isActive ? 'is-active' : ''}`}
+                        className={`nlm-source-row is-table ${isActive ? 'is-active' : ''} ${
+                          onToggleTableSelection
+                            ? isTableChecked
+                              ? 'is-selected-source'
+                              : 'is-unselected-source'
+                            : ''
+                        }`}
                       >
+                        {onToggleTableSelection && (
+                          <input
+                            type="checkbox"
+                            className="nlm-source-checkbox"
+                            checked={isTableChecked}
+                            disabled={isBusy}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => onToggleTableSelection(t.entity)}
+                            aria-label={`Include table ${t.displayName} in AI context`}
+                            title={
+                              isTableChecked
+                                ? `Exclude "${t.displayName}" from AI context`
+                                : `Include "${t.displayName}" in AI context`
+                            }
+                          />
+                        )}
                         <button
                           type="button"
                           className="nlm-source-row-btn"
@@ -544,11 +652,47 @@ export default function KnowledgeSourceBar({
                         (selectedDocumentName &&
                           doc.filename.toLowerCase() === selectedDocumentName.toLowerCase())
                     );
+                    const isMuted = doc.is_active === false;
+                    const isRuleDoc = Boolean(
+                      doc.is_rule || (doc.doc_id && ruleDocIds?.has(doc.doc_id))
+                    );
+                    const isDocChecked = Boolean(
+                      !isMuted && !isRuleDoc && doc.doc_id && selectedDocSet.has(doc.doc_id)
+                    );
+                    const isTogglingThis = Boolean(doc.doc_id && togglingDocId === doc.doc_id);
                     return (
                       <div
                         key={doc.doc_id || doc.filename}
-                        className={`nlm-source-row is-doc ${isDocActive ? 'is-active' : ''}`}
+                        className={`nlm-source-row is-doc ${isDocActive ? 'is-active' : ''} ${
+                          isMuted ? 'is-muted' : ''
+                        } ${
+                          onToggleDocSelection && !isMuted && !isRuleDoc
+                            ? isDocChecked
+                              ? 'is-selected-source'
+                              : 'is-unselected-source'
+                            : ''
+                        }`}
                       >
+                        {onToggleDocSelection && doc.doc_id && (
+                          <input
+                            type="checkbox"
+                            className="nlm-source-checkbox"
+                            checked={isDocChecked}
+                            disabled={isBusy || isMuted || isRuleDoc}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => onToggleDocSelection(doc.doc_id)}
+                            aria-label={`Include document ${doc.filename} in AI context`}
+                            title={
+                              isMuted
+                                ? 'Muted document is excluded from AI context'
+                                : isRuleDoc
+                                  ? 'Managed as a Workspace Rule'
+                                  : isDocChecked
+                                    ? `Exclude "${doc.filename}" from AI context`
+                                    : `Include "${doc.filename}" in AI context`
+                            }
+                          />
+                        )}
                         <button
                           type="button"
                           className="nlm-source-row-btn"
@@ -556,19 +700,53 @@ export default function KnowledgeSourceBar({
                             onSelectDocument?.(doc);
                             onSourceActivated?.();
                           }}
-                          title={`View full document "${doc.filename}" (${doc.page_count} page(s), ${doc.chunk_count} chunk(s))${isGDoc ? ' [Google Docs RAG Ingested]' : ''}`}
+                          title={`View full document "${doc.filename}" (${doc.page_count} page(s), ${doc.chunk_count} chunk(s))${isGDoc ? ' [Google Docs RAG Ingested]' : ''}${isMuted ? ' [Muted]' : ''}${isRuleDoc ? ' [Workspace Rule]' : ''}`}
                         >
                           <span className="nlm-source-row-icon">
                             <FileText size={14} />
                           </span>
                           <span className="nlm-source-row-main">
-                            <span className="nlm-source-row-name">{doc.filename}</span>
+                            <span className="nlm-source-row-name-wrap">
+                              <span className="nlm-source-row-name">{doc.filename}</span>
+                              {isRuleDoc && <span className="nlm-rule-badge">Rule</span>}
+                            </span>
                             <span className="nlm-source-row-meta">
                               {doc.chunk_count} chunk{doc.chunk_count === 1 ? '' : 's'}
                               {isGDoc ? ' · GDOC' : ''}
+                              {isMuted ? ' · Muted' : ''}
                             </span>
                           </span>
                         </button>
+                        {onToggleDocumentActive && doc.doc_id && (
+                          <button
+                            type="button"
+                            className={`nlm-doc-active-toggle ${isMuted ? 'is-muted' : 'is-on'}`}
+                            disabled={isBusy || isTogglingThis}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleDocumentActive(doc, isMuted);
+                            }}
+                            title={
+                              isMuted
+                                ? `Re-enable "${doc.filename}" for AI retrieval`
+                                : `Mute "${doc.filename}" (exclude from AI retrieval without deleting)`
+                            }
+                            aria-label={
+                              isMuted
+                                ? `Activate document ${doc.filename}`
+                                : `Mute document ${doc.filename}`
+                            }
+                          >
+                            {isTogglingThis ? (
+                              <Loader2 size={10} className="spin" />
+                            ) : isMuted ? (
+                              <EyeOff size={10} />
+                            ) : (
+                              <Eye size={10} />
+                            )}
+                            <span>{isMuted ? 'Muted' : 'Active'}</span>
+                          </button>
+                        )}
                         {onRemoveDocument && doc.doc_id && (
                           <button
                             type="button"

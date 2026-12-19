@@ -23,6 +23,8 @@ import type {
   BusinessSheetTableInfo,
   BusinessSheetsListResponse,
   ConversationHistoryTurn,
+  SelectedSourcesInput,
+  WorkspaceRule,
 } from '../../../shared/types/contracts';
 
 export type { ConversationHistoryTurn };
@@ -843,6 +845,8 @@ export interface ExecuteWorkspaceOperationParams {
   prompt: string;
   entity?: string | null;
   table_name?: string | null;
+  session_id?: string;
+  selected_sources?: SelectedSourcesInput;
   customer_context?: {
     customer_name?: string;
     customer_email?: string;
@@ -863,6 +867,8 @@ export async function executeWorkspaceOperationApi({
   prompt,
   entity,
   table_name,
+  session_id,
+  selected_sources,
   customer_context,
   history = [],
   conversation_history,
@@ -884,12 +890,114 @@ export async function executeWorkspaceOperationApi({
       entity: isExplicitEntity ? entity : 'user',
       conversation_history: slicedHistory,
       history: slicedHistory,
+      ...(session_id ? { session_id: String(session_id).trim() } : {}),
+      ...(selected_sources ? { selected_sources } : {}),
       ...((table_name || legacyTable)
         ? { table_name: String(table_name || legacyTable).trim() }
         : {}),
       ...(customer_context ? { customer_context } : {}),
     }),
   });
+}
+
+// =============================================================================
+// Workspace Rules & Document Active State APIs (Step 3)
+// =============================================================================
+
+export interface WorkspaceRulesListResponse {
+  status: string;
+  workspace_id: string;
+  rules: WorkspaceRule[];
+  count: number;
+}
+
+export async function listWorkspaceRulesApi(
+  workspaceId: string,
+  options?: { activeOnly?: boolean }
+): Promise<WorkspaceRulesListResponse> {
+  const qs = options?.activeOnly ? '?activeOnly=true' : '';
+  return request<WorkspaceRulesListResponse>(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/rules${qs}`,
+    { method: 'GET' }
+  );
+}
+
+export async function createWorkspaceRuleApi(
+  workspaceId: string,
+  payload: {
+    title: string;
+    rule_type: 'text' | 'document';
+    content?: string | null;
+    doc_id?: string | null;
+    is_active?: boolean;
+    priority?: number;
+  }
+): Promise<{ status: string; workspace_id: string; rule: WorkspaceRule }> {
+  return request(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/rules`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function updateWorkspaceRuleApi(
+  workspaceId: string,
+  ruleId: string,
+  patch: {
+    title?: string;
+    content?: string | null;
+    is_active?: boolean;
+    priority?: number;
+  }
+): Promise<{ status: string; workspace_id: string; rule: WorkspaceRule }> {
+  return request(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/rules/${encodeURIComponent(ruleId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export async function deleteWorkspaceRuleApi(
+  workspaceId: string,
+  ruleId: string
+): Promise<{
+  status: string;
+  workspace_id: string;
+  deleted: boolean;
+  id: string;
+  title: string;
+  doc_id: string | null;
+}> {
+  return request(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/rules/${encodeURIComponent(ruleId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function setWorkspaceDocumentActiveApi(
+  workspaceId: string,
+  docIdentifier: string,
+  isActive: boolean
+): Promise<{
+  status: string;
+  business_id: string;
+  workspace_id: string;
+  doc_id: string;
+  filename: string;
+  is_active: boolean;
+  updated_chunks: number;
+}> {
+  return request(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/documents/${encodeURIComponent(docIdentifier)}/active`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ is_active: Boolean(isActive) }),
+    }
+  );
 }
 
 export interface ResolveWorkspaceSocraticParams {

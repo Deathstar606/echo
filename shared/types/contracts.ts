@@ -443,6 +443,8 @@ export interface WorkspaceDocument {
   total_chunks?: number;
   excerpt?: string;
   created_at?: string;
+  is_active?: boolean;
+  is_rule?: boolean;
 }
 
 export interface SocraticOption {
@@ -552,10 +554,18 @@ export interface WorkingSetSummary {
 
 export type HitlTier = 'clarification' | 'action_preview';
 
+export type RulesMode = 'titles_only' | 'on_demand_fetched' | 'force_injected';
+
+export interface WorkspaceTelemetry {
+  rules_mode?: RulesMode;
+  [key: string]: unknown;
+}
+
 export interface ClarificationRequiredPayload {
   status: 'CLARIFICATION_REQUIRED';
   hitl_tier?: HitlTier;
   working_set?: WorkingSetSummary;
+  telemetry?: WorkspaceTelemetry;
   workflow_id: string;
   target_entity?: string;
   matched_row_ids?: string[];
@@ -570,6 +580,7 @@ export interface PreviewReadyPayload {
   status: 'PREVIEW_READY';
   hitl_tier?: HitlTier;
   working_set?: WorkingSetSummary;
+  telemetry?: WorkspaceTelemetry;
   workflow_id: string;
   workflow_type?: 'socratic_b2b' | 'document_table_sync';
   operation_mode?: 'create' | 'update' | 'delete' | 'mixed';
@@ -604,6 +615,7 @@ export interface ExecutedPayload {
   status: 'EXECUTED';
   hitl_tier?: HitlTier;
   working_set?: WorkingSetSummary;
+  telemetry?: WorkspaceTelemetry;
   workflow_id: string;
   target_entity?: string;
   created_rows_count?: number;
@@ -635,6 +647,7 @@ export interface ConversationalPayload {
   conversational: true;
   hitl_tier?: HitlTier;
   working_set?: WorkingSetSummary;
+  telemetry?: WorkspaceTelemetry;
   intent: string;
   message: string;
   citations: Citation[];

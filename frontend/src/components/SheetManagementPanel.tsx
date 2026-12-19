@@ -42,6 +42,7 @@ import type {
   Citation,
   WorkspaceDocument,
   WorkspaceMutationDiff,
+  WorkspaceRule,
   ConversationHistoryTurn,
 } from "../../../shared/types/contracts";
 
@@ -90,6 +91,8 @@ import {
   updateDocumentContentApi,
   uploadWorkspaceDocument,
   deleteWorkspaceDocument,
+  listWorkspaceRulesApi,
+  setWorkspaceDocumentActiveApi,
   seedWorkspaceDemo,
   listGoogleSpreadsheetsApi,
   importGoogleSheetApi,
@@ -105,7 +108,38 @@ import SocraticOperationsWorkbench from "./SocraticOperationsWorkbench";
 import B2BActionStagePanel from "./B2BActionStagePanel";
 import CitationBadges from "./CitationBadges";
 import CitationInspectorModal from "./CitationInspectorModal";
+import WorkspaceRulesDrawer from "./WorkspaceRulesDrawer";
 import { useB2BOperationsWorkflow } from "../hooks/useB2BOperationsWorkflow";
+
+const MUTED_DOCS_STORAGE_PREFIX = "echo_muted_docs_";
+
+function readMutedDocsFromStorage(workspaceId: string): WorkspaceDocument[] {
+  if (!workspaceId || typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(`${MUTED_DOCS_STORAGE_PREFIX}${workspaceId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((d) => d && typeof d.doc_id === "string" && d.doc_id.trim())
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeMutedDocsToStorage(workspaceId: string, docs: WorkspaceDocument[]): void {
+  if (!workspaceId || typeof window === "undefined") return;
+  try {
+    const key = `${MUTED_DOCS_STORAGE_PREFIX}${workspaceId}`;
+    if (docs.length === 0) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(docs));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 interface SamplePrompt {
   type: "query" | "mutation";
@@ -562,6 +596,13 @@ export default function SheetManagementPanel(): React.ReactElement {
 
   // Cross-Document RAG & Socratic Operations state
   const [documents, setDocuments] = useState<WorkspaceDocument[]>([]);
+  const [mutedDocsCache, setMutedDocsCache] = useState<WorkspaceDocument[]>(() =>
+    readMutedDocsFromStorage(activeBusinessId)
+  );
+  const [workspaceRules, setWorkspaceRules] = useState<WorkspaceRule[]>([]);
+  const [isLoadingRules, setIsLoadingRules] = useState<boolean>(false);
+  const [isRulesDrawerOpen, setIsRulesDrawerOpen] = useState<boolean>(false);
+  const [togglingDocId, setTogglingDocId] = useState<string | null>(null);
   const [isUploadingDoc, setIsUploadingDoc] = useState<boolean>(false);
   const [isSeedingDemo, setIsSeedingDemo] = useState<boolean>(false);
   const [activeCitation, setActiveCitation] = useState<Citation | null>(null);
@@ -587,7 +628,79 @@ export default function SheetManagementPanel(): React.ReactElement {
     setDocDraftText("");
     setDocSaveError(null);
     setSelectedChunkId(null);
+    setIsRulesDrawerOpen(false);
+    setTogglingDocId(null);
+    setMutedDocsCache(readMutedDocsFromStorage(activeBusinessId));
   }, [activeBusinessId]);
+
+  const loadWorkspaceRules = useCallback(
+    async (targetBizId = activeBusinessId) => {
+      const cleanBizId = String(targetBizId || "").trim();
+      if (!cleanBizId) {
+        setWorkspaceRules([]);
+        return;
+      }
+      setIsLoadingRules(true);
+      try {
+        const res = await listWorkspaceRulesApi(cleanBizId);
+        if (activeBusinessIdRef.current === cleanBizId) {
+          setWorkspaceRules(Array.isArray(res?.rules) ? res.rules : []);
+        }
+      } catch {
+        if (activeBusinessIdRef.current === cleanBizId) {
+          setWorkspaceRules([]);
+        }
+      } finally {
+        if (activeBusinessIdRef.current === cleanBizId) {
+          setIsLoadingRules(false);
+        }
+      }
+    },
+    [activeBusinessId],
+  );
+
+  useEffect(() => {
+    if (!activeBusinessId) {
+      setWorkspaceRules([]);
+      return;
+    }
+    loadWorkspaceRules(activeBusinessId);
+  }, [activeBusinessId, loadWorkspaceRules]);
+
+  const ruleDocIds = useMemo(
+    () =>
+      new Set(
+        workspaceRules
+          .filter((r) => r.rule_type === "document" && r.doc_id)
+          .map((r) => String(r.doc_id)),
+      ),
+    [workspaceRules],
+  );
+
+  const activeRulesCount = useMemo(
+    () => workspaceRules.filter((r) => r.is_active).length,
+    [workspaceRules],
+  );
+
+  // Merge active docs from API with persisted muted docs so muted items remain visible for 1-click re-enable
+  const enrichedDocuments = useMemo<WorkspaceDocument[]>(() => {
+    const activeIds = new Set(documents.map((d) => d.doc_id).filter(Boolean));
+    const merged: WorkspaceDocument[] = documents.map((d) => ({
+      ...d,
+      is_active: d.is_active !== false,
+      is_rule: Boolean(d.is_rule || (d.doc_id && ruleDocIds.has(d.doc_id))),
+    }));
+    for (const muted of mutedDocsCache) {
+      if (muted.doc_id && !activeIds.has(muted.doc_id)) {
+        merged.push({
+          ...muted,
+          is_active: false,
+          is_rule: Boolean(muted.is_rule || ruleDocIds.has(muted.doc_id)),
+        });
+      }
+    }
+    return merged;
+  }, [documents, mutedDocsCache, ruleDocIds]);
   const [flashHighlightedLocator, setFlashHighlightedLocator] = useState<
     string | null
   >(null);
@@ -1297,7 +1410,13 @@ export default function SheetManagementPanel(): React.ReactElement {
     setClientAppendError(null);
     const res = await deleteWorkspaceDocument(doc.doc_id, activeBusinessId);
     removeCachedDocument(activeBusinessId, doc.doc_id || doc.filename);
+    setMutedDocsCache((prev) => {
+      const next = prev.filter((item) => item.doc_id !== doc.doc_id);
+      writeMutedDocsToStorage(activeBusinessId, next);
+      return next;
+    });
     await loadDocuments(activeBusinessId, { forceRefresh: true });
+    await loadWorkspaceRules(activeBusinessId);
     if (activeCitation && activeCitation.source_id === doc.doc_id) {
       setActiveCitation(null);
       setSelectedChunkId(null);
@@ -1316,6 +1435,49 @@ export default function SheetManagementPanel(): React.ReactElement {
       res?.message || `Removed "${doc.filename}" and its indexed chunks.`,
     );
     setTimeout(() => setAddRowSuccessToast(null), 4000);
+  };
+
+  const handleToggleDocumentActive = async (
+    doc: WorkspaceDocument,
+    nextActive: boolean,
+  ) => {
+    if (!activeBusinessId || !doc?.doc_id) return;
+    setTogglingDocId(doc.doc_id);
+    setClientAppendError(null);
+    try {
+      await setWorkspaceDocumentActiveApi(activeBusinessId, doc.doc_id, nextActive);
+      if (nextActive) {
+        setMutedDocsCache((prev) => {
+          const next = prev.filter((item) => item.doc_id !== doc.doc_id);
+          writeMutedDocsToStorage(activeBusinessId, next);
+          return next;
+        });
+        await loadDocuments(activeBusinessId, { forceRefresh: true });
+      } else {
+        setMutedDocsCache((prev) => {
+          const filtered = prev.filter((item) => item.doc_id !== doc.doc_id);
+          const next = [...filtered, { ...doc, is_active: false }];
+          writeMutedDocsToStorage(activeBusinessId, next);
+          return next;
+        });
+        setDocuments((prev) => prev.filter((item) => item.doc_id !== doc.doc_id));
+      }
+      if (ruleDocIds.has(doc.doc_id)) {
+        await loadWorkspaceRules(activeBusinessId);
+      }
+      setAddRowSuccessToast(
+        nextActive
+          ? `Re-enabled "${doc.filename}" for AI retrieval.`
+          : `Muted "${doc.filename}". It will be excluded from AI retrieval until re-enabled.`,
+      );
+      setTimeout(() => setAddRowSuccessToast(null), 3500);
+    } catch (err: any) {
+      setClientAppendError(
+        err?.message || `Failed to update active state for "${doc.filename}".`,
+      );
+    } finally {
+      setTogglingDocId(null);
+    }
   };
 
   // Dynamic sample prompts according to active entity and workspace sources
@@ -1819,6 +1981,8 @@ export default function SheetManagementPanel(): React.ReactElement {
   const b2bWorkflow = useB2BOperationsWorkflow({
     activeBusinessId,
     activeEntity,
+    availableTables: tableList,
+    documents: enrichedDocuments,
     isBusy,
     nlPrompt,
     onPromptChange: (prompt) => dispatch(setSheetNlPrompt(prompt)),
@@ -2029,10 +2193,21 @@ export default function SheetManagementPanel(): React.ReactElement {
               }
               loadSyncedSheets(activeBusinessId, { forceRefresh: true });
             }}
-            documents={documents}
+            documents={enrichedDocuments}
             onUploadDocument={handleUploadDocument}
             onRemoveDocument={handleRemoveDocument}
             onSelectDocument={handleSelectDocument}
+            selectedTables={b2bWorkflow.selectedTables}
+            selectedDocIds={b2bWorkflow.selectedDocIds}
+            onToggleTableSelection={b2bWorkflow.toggleTableSelection}
+            onToggleDocSelection={b2bWorkflow.toggleDocSelection}
+            onSelectAllSources={b2bWorkflow.selectAllSources}
+            onClearAllSources={b2bWorkflow.clearAllSources}
+            onToggleDocumentActive={handleToggleDocumentActive}
+            togglingDocId={togglingDocId}
+            ruleDocIds={ruleDocIds}
+            activeRulesCount={activeRulesCount}
+            onOpenRulesDrawer={() => setIsRulesDrawerOpen(true)}
             selectedDocumentId={selectedDoc?.doc_id || null}
             selectedDocumentName={
               selectedDoc
@@ -2456,6 +2631,9 @@ export default function SheetManagementPanel(): React.ReactElement {
               workflowStatus={b2bWorkflow.workflowStatus}
               activeEntity={activeEntity}
               isBusy={isBusy || b2bWorkflow.workflowStatus === "executing"}
+              hitlTier={b2bWorkflow.hitlTier}
+              workingSet={b2bWorkflow.workingSet}
+              onSelectSourcesAndRerun={b2bWorkflow.selectSourcesAndRerun}
               clarificationData={b2bWorkflow.clarificationData}
               selectedOptionsMap={b2bWorkflow.selectedOptionsMap}
               previewData={b2bWorkflow.previewData}
@@ -3441,6 +3619,11 @@ export default function SheetManagementPanel(): React.ReactElement {
             executingStep={b2bWorkflow.executingStep}
             workflowError={b2bWorkflow.workflowError}
             conversationHistory={b2bWorkflow.conversationHistory}
+            workingSet={b2bWorkflow.workingSet}
+            onClearWorkingSet={b2bWorkflow.clearWorkingSet}
+            onSelectSourcesAndRerun={b2bWorkflow.selectSourcesAndRerun}
+            activeRulesCount={activeRulesCount}
+            onOpenRulesDrawer={() => setIsRulesDrawerOpen(true)}
             isBusy={isBusy}
             nlPrompt={nlPrompt}
             onPromptChange={(prompt) => dispatch(setSheetNlPrompt(prompt))}
@@ -4360,6 +4543,11 @@ export default function SheetManagementPanel(): React.ReactElement {
                   executingStep={b2bWorkflow.executingStep}
                   workflowError={b2bWorkflow.workflowError}
                   conversationHistory={b2bWorkflow.conversationHistory}
+                  workingSet={b2bWorkflow.workingSet}
+                  onClearWorkingSet={b2bWorkflow.clearWorkingSet}
+                  onSelectSourcesAndRerun={b2bWorkflow.selectSourcesAndRerun}
+                  activeRulesCount={activeRulesCount}
+                  onOpenRulesDrawer={() => setIsRulesDrawerOpen(true)}
                   isBusy={isBusy}
                   nlPrompt={nlPrompt}
                   onPromptChange={(prompt) =>
@@ -4414,6 +4602,19 @@ export default function SheetManagementPanel(): React.ReactElement {
           </motion.button>
         )}
       </AnimatePresence>
+      {/* Workspace Rules Slide-Over Drawer */}
+      <WorkspaceRulesDrawer
+        isOpen={isRulesDrawerOpen}
+        workspaceId={activeBusinessId}
+        rules={workspaceRules}
+        documents={enrichedDocuments}
+        isLoading={isLoadingRules}
+        onClose={() => setIsRulesDrawerOpen(false)}
+        onRulesChanged={async () => {
+          await loadWorkspaceRules(activeBusinessId);
+          await loadDocuments(activeBusinessId, { forceRefresh: true });
+        }}
+      />
     </motion.div>
   );
 }

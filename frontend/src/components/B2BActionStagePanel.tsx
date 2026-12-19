@@ -18,9 +18,11 @@ import type {
   ClarificationRequiredPayload,
   DocumentSyncColumnSchema,
   ExecutedPayload,
+  HitlTier,
   PreviewReadyPayload,
   SocraticOption,
   SocraticQuestion,
+  WorkingSetSummary,
   WorkspaceEmailPreview,
   WorkspaceMutationDiff,
 } from '../../../shared/types/contracts';
@@ -31,6 +33,9 @@ interface B2BActionStagePanelProps {
   workflowStatus: WorkflowStatus;
   activeEntity: string;
   isBusy: boolean;
+  hitlTier?: HitlTier | null;
+  workingSet?: WorkingSetSummary | null;
+  onSelectSourcesAndRerun?: (hint: { tables?: string[]; documentIds?: string[] }) => void;
   clarificationData: ClarificationRequiredPayload | null;
   selectedOptionsMap: Record<string, string>;
   previewData: PreviewReadyPayload | null;
@@ -64,6 +69,9 @@ export default function B2BActionStagePanel({
   workflowStatus,
   activeEntity,
   isBusy,
+  hitlTier,
+  workingSet,
+  onSelectSourcesAndRerun,
   clarificationData,
   selectedOptionsMap,
   previewData,
@@ -113,10 +121,59 @@ export default function B2BActionStagePanel({
     );
   }, [previewData?.workflow_id]);
 
+  const unselectedHint = workingSet?.unselected_sources_hint;
+  const hintedTables = Array.isArray(unselectedHint?.tables)
+    ? unselectedHint!.tables.filter(Boolean)
+    : [];
+  const hintedDocs = Array.isArray(unselectedHint?.documents)
+    ? unselectedHint!.documents.filter((d) => Boolean(d?.doc_id))
+    : [];
+  const hasUnselectedHint = hintedTables.length > 0 || hintedDocs.length > 0;
+
+  const renderUnselectedSourceBanner = () => {
+    if (!hasUnselectedHint || !onSelectSourcesAndRerun) return null;
+    const labelParts: string[] = [];
+    if (hintedTables.length > 0) {
+      labelParts.push(`Table${hintedTables.length === 1 ? '' : 's'}: ${hintedTables.join(', ')}`);
+    }
+    if (hintedDocs.length > 0) {
+      labelParts.push(
+        `Doc${hintedDocs.length === 1 ? '' : 's'}: ${hintedDocs.map((d) => d.filename).join(', ')}`
+      );
+    }
+    return (
+      <div className="unselected-source-banner" role="alert">
+        <div className="unselected-source-banner-text">
+          <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+          <div>
+            <strong>Unselected source may be needed:</strong> {labelParts.join(' • ')}
+          </div>
+        </div>
+        <button
+          type="button"
+          className="unselected-source-rerun-btn"
+          disabled={isBusy}
+          onClick={() =>
+            onSelectSourcesAndRerun({
+              tables: hintedTables,
+              documentIds: hintedDocs.map((d) => d.doc_id),
+            })
+          }
+        >
+          + Select &amp; Re-run
+        </button>
+      </div>
+    );
+  };
+
   if (
     workflowStatus === 'clarification' &&
     clarificationData
   ) {
+    const resolvedTierLabel =
+      (hitlTier || clarificationData.hitl_tier) === 'clarification'
+        ? 'TIER 1 • CLARIFICATION REQUIRED'
+        : 'TIER 1 • CLARIFICATION REQUIRED';
     return (
       <motion.section
         aria-label="Socratic conflict clarification panel"
@@ -134,6 +191,7 @@ export default function B2BActionStagePanel({
           boxShadow: '0 4px 12px rgba(245, 158, 11, 0.1)',
         }}
       >
+        {renderUnselectedSourceBanner()}
         <div
           style={{
             display: 'flex',
@@ -158,7 +216,7 @@ export default function B2BActionStagePanel({
             }}
           >
             <ShieldAlert size={13} />
-            ACTION PAUSED • CLARIFICATION REQUIRED
+            {resolvedTierLabel}
           </span>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
@@ -302,7 +360,8 @@ export default function B2BActionStagePanel({
             type="button"
             className="btn-warm-outlined"
             style={{ padding: '8px 14px', fontSize: '12px' }}
-            onClick={onResetWorkflow}
+            disabled={isBusy}
+            onClick={onCancelOperation || onResetWorkflow}
           >
             Cancel
           </button>
@@ -476,6 +535,7 @@ export default function B2BActionStagePanel({
           boxShadow: '0 4px 14px rgba(57, 70, 211, 0.12)',
         }}
       >
+        {renderUnselectedSourceBanner()}
         <div
           style={{
             display: 'flex',
@@ -501,8 +561,8 @@ export default function B2BActionStagePanel({
           >
             <Sparkles size={13} />
             {isDocumentSync
-              ? `DOCUMENT SYNC PREVIEW • ${String(previewData.operation_mode || 'READY').toUpperCase()}`
-              : 'STAGE 1 ACTION PREVIEW • READY'}
+              ? `TIER 2 • DOCUMENT SYNC PREVIEW (${String(previewData.operation_mode || 'READY').toUpperCase()})`
+              : 'TIER 2 • ACTION PREVIEW (APPROVAL REQUIRED)'}
           </span>
 
           {!isDocumentSync && (
@@ -893,87 +953,223 @@ export default function B2BActionStagePanel({
           </div>
         )}
 
-        {previewTab === 'mutations' && !isDocumentSync && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-              Proposed modifications for {previewData.mutations_preview?.length || 0} row(s) in{' '}
-              <code>{previewData.mutations_preview?.[0]?.table_name || activeEntity}</code>. Affected
-              rows are highlighted live in the data table below.
-            </div>
+        {previewTab === 'mutations' && !isDocumentSync && (() => {
+          const groupedMutations = new Map<string, WorkspaceMutationDiff[]>();
+          for (const mut of previewData.mutations_preview || []) {
+            const tbl = String(
+              mut.table_name || previewData.target_entity || activeEntity || 'table'
+            ).trim();
+            const list = groupedMutations.get(tbl) || [];
+            list.push(mut);
+            groupedMutations.set(tbl, list);
+          }
+          const tableGroups = Array.from(groupedMutations.entries());
 
-            <div
-              style={{
-                maxHeight: '260px',
-                overflowY: 'auto',
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))',
-                gap: '8px',
-                paddingRight: '2px',
-              }}
-            >
-              {(previewData.mutations_preview || []).map((mut, idx) => (
-                <div
-                  key={`${mut.row_identifier}-${idx}`}
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: '8px',
-                    backgroundColor: 'var(--bg-panel)',
-                    border: '1px solid var(--border-warm)',
-                    fontSize: '12px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '6px',
-                  }}
-                >
-                  <div style={{ fontWeight: 700, color: 'var(--primary-indigo-text)' }}>
-                    Row Identifier: {mut.row_identifier}
-                  </div>
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                Proposed modifications for{' '}
+                <strong>{previewData.mutations_preview?.length || 0}</strong> row(s) across{' '}
+                <strong>{tableGroups.length || 1}</strong> table(s). Affected rows are highlighted
+                in the data table below.
+              </div>
 
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                    {Object.keys(mut.after || {}).map((col) => (
-                      <div
-                        key={col}
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '4px',
-                          backgroundColor: 'var(--bg-card)',
-                          padding: '3px 7px',
-                          borderRadius: '5px',
-                          border: '1px solid var(--border-subtle)',
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>{col}:</span>
-                        <del
-                          style={{
-                            color: '#dc2626',
-                            backgroundColor: 'var(--status-error-bg)',
-                            padding: '1px 5px',
-                            borderRadius: '4px',
-                          }}
-                        >
-                          {String(mut.before?.[col] ?? '—')}
-                        </del>
-                        <ArrowRight size={11} color="var(--text-muted)" />
-                        <strong
-                          style={{
-                            color: '#16a34a',
-                            backgroundColor: 'var(--status-success-bg)',
-                            padding: '1px 5px',
-                            borderRadius: '4px',
-                          }}
-                        >
-                          {String(mut.after?.[col])}
-                        </strong>
-                      </div>
-                    ))}
+              <div
+                style={{
+                  maxHeight: '300px',
+                  overflowY: 'auto',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px',
+                  paddingRight: '2px',
+                }}
+              >
+                {tableGroups.map(([tableName, muts]) => (
+                  <div
+                    key={tableName}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
+                      padding: '8px 10px',
+                      borderRadius: '8px',
+                      backgroundColor: 'var(--bg-subtle-warm)',
+                      border: '1px solid var(--border-warm)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        fontSize: '11.5px',
+                        fontWeight: 700,
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                        <Table2 size={12} color="var(--primary-indigo)" />
+                        <code>{tableName}</code>
+                      </span>
+                      <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                        {muts.length} row{muts.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                        gap: '6px',
+                      }}
+                    >
+                      {muts.map((mut, idx) => {
+                        const op = mut.operation || 'update';
+                        const opBadge =
+                          op === 'delete'
+                            ? { bg: 'var(--status-error-bg)', color: '#dc2626', label: '- DELETE' }
+                            : op === 'create'
+                              ? { bg: 'var(--status-success-bg)', color: '#16a34a', label: '+ ADD' }
+                              : {
+                                  bg: 'var(--accent-lavender-bg)',
+                                  color: 'var(--primary-indigo-text)',
+                                  label: '~ UPDATE',
+                                };
+                        const fieldKeys =
+                          op === 'delete'
+                            ? Object.keys(mut.before || {})
+                            : Object.keys(mut.after || {});
+
+                        return (
+                          <div
+                            key={`${tableName}-${mut.row_identifier || idx}-${idx}`}
+                            style={{
+                              padding: '8px 10px',
+                              borderRadius: '7px',
+                              backgroundColor: 'var(--bg-card)',
+                              border: '1px solid var(--border-subtle)',
+                              fontSize: '11.5px',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '6px',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '6px',
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <span style={{ fontWeight: 700, color: 'var(--primary-indigo-text)' }}>
+                                Row: {String(mut.row_identifier ?? mut.id ?? idx + 1)}
+                              </span>
+                              <span
+                                style={{
+                                  padding: '1px 6px',
+                                  borderRadius: '999px',
+                                  fontSize: '10px',
+                                  fontWeight: 800,
+                                  backgroundColor: opBadge.bg,
+                                  color: opBadge.color,
+                                }}
+                              >
+                                {opBadge.label}
+                              </span>
+                            </div>
+
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
+                              {fieldKeys.map((col) => {
+                                const beforeVal = mut.before?.[col];
+                                const afterVal = mut.after?.[col];
+                                return (
+                                  <div
+                                    key={col}
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      backgroundColor: 'var(--bg-panel)',
+                                      padding: '2px 6px',
+                                      borderRadius: '5px',
+                                      border: '1px solid var(--border-subtle)',
+                                      flexWrap: 'wrap',
+                                    }}
+                                  >
+                                    <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>
+                                      {col}:
+                                    </span>
+                                    {op === 'delete' ? (
+                                      <del
+                                        style={{
+                                          color: '#dc2626',
+                                          backgroundColor: 'var(--status-error-bg)',
+                                          padding: '1px 4px',
+                                          borderRadius: '4px',
+                                        }}
+                                      >
+                                        {typeof beforeVal === 'object' && beforeVal !== null
+                                          ? JSON.stringify(beforeVal)
+                                          : String(beforeVal ?? '—')}
+                                      </del>
+                                    ) : op === 'create' ? (
+                                      <strong
+                                        style={{
+                                          color: '#16a34a',
+                                          backgroundColor: 'var(--status-success-bg)',
+                                          padding: '1px 4px',
+                                          borderRadius: '4px',
+                                        }}
+                                      >
+                                        {typeof afterVal === 'object' && afterVal !== null
+                                          ? JSON.stringify(afterVal)
+                                          : String(afterVal ?? '—')}
+                                      </strong>
+                                    ) : (
+                                      <>
+                                        <del
+                                          style={{
+                                            color: '#dc2626',
+                                            backgroundColor: 'var(--status-error-bg)',
+                                            padding: '1px 4px',
+                                            borderRadius: '4px',
+                                          }}
+                                        >
+                                          {typeof beforeVal === 'object' && beforeVal !== null
+                                            ? JSON.stringify(beforeVal)
+                                            : String(beforeVal ?? '—')}
+                                        </del>
+                                        <ArrowRight size={10} color="var(--text-muted)" />
+                                        <strong
+                                          style={{
+                                            color: '#16a34a',
+                                            backgroundColor: 'var(--status-success-bg)',
+                                            padding: '1px 4px',
+                                            borderRadius: '4px',
+                                          }}
+                                        >
+                                          {typeof afterVal === 'object' && afterVal !== null
+                                            ? JSON.stringify(afterVal)
+                                            : String(afterVal ?? '—')}
+                                        </strong>
+                                      </>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {!isDocumentSync && previewTab === 'emails' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -1369,7 +1565,7 @@ export default function B2BActionStagePanel({
               ? `Confirm & Apply to Active Table (${includedMutations.length} row${includedMutations.length === 1 ? '' : 's'})`
               : !hasMutations && activeEmails.length > 0
                 ? `Confirm & Send (${activeEmails.length} Email${activeEmails.length === 1 ? '' : 's'})`
-                : 'Approve All & Execute (Stage 2 Confirm)'}
+                : 'Approve & Execute'}
           </button>
 
           {!isDocumentSync && clarificationData && (
@@ -1388,7 +1584,7 @@ export default function B2BActionStagePanel({
             className="btn-warm-outlined"
             style={{ padding: '8px 14px', fontSize: '12px' }}
             disabled={isBusy}
-            onClick={isDocumentSync && onCancelOperation ? onCancelOperation : onResetWorkflow}
+            onClick={onCancelOperation || onResetWorkflow}
           >
             {isDocumentSync ? 'Stop / Cancel Update' : 'Cancel'}
           </button>
