@@ -1178,4 +1178,169 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
     assert.equal(patch.links[0].from_id, 'BO-900');
     assert.equal(patch.links[0].to_id, 'uuid-prod-1');
   });
+
+  it('Test 14 (Hardening Guards): Rejects empty stage_action_plan and hides/blocks request_clarification in Turn 2', async () => {
+    const sessionId = `${testSessionPrefix}-g14`;
+    try {
+      // 14a: Empty stage_action_plan rejected on step 1 -> retried with valid mutation on step 2
+      let stepCall = 0;
+      let sawEmptyGuard = false;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              expanded_queries: ['update order'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          stepCall += 1;
+          if (stepCall === 1) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [{ tool_name: 'stage_action_plan', args: { mutations: [], emails: [] } }],
+            });
+          }
+          if (userPrompt.includes('EMPTY_ACTION_PLAN_REJECTED')) sawEmptyGuard = true;
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [
+              {
+                tool_name: 'stage_action_plan',
+                args: {
+                  mutations: [
+                    {
+                      table_name: 'backorders_dataset',
+                      operation: 'update',
+                      row_identifier: testBoPass.backorder_id,
+                      updates: { fulfillment_status: 'Approved' },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const retried = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Update test backorder status to Approved.',
+        sessionId,
+        selectedSources: { tables: ['backorders_dataset'], document_ids: [] },
+      });
+      createdWorkflowIds.push(retried.workflow_id);
+      assert.equal(sawEmptyGuard, true, 'Empty stage_action_plan must trigger EMPTY_ACTION_PLAN_REJECTED');
+      assert.equal(retried.status, 'PREVIEW_READY');
+      assert.equal(retried.mutations_preview.length, 1);
+
+      // 14b: Turn 2 resolution omits request_clarification from tools AND blocks it if emitted anyway
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              prefers_clarification: true,
+              expanded_queries: ['policy conflict'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [
+              {
+                tool_name: 'request_clarification',
+                args: {
+                  conflict_summary: 'Need choice.',
+                  affected_rows_count: 1,
+                  conflicting_rows_count: 1,
+                  socratic_questions: [
+                    { question_id: 'q1', question_text: 'Choose?', options: [{ option_id: 'opt_a', label: 'A', rule_interpretation: 'Proceed' }] },
+                  ],
+                },
+              },
+            ],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const t1 = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Process backorder — ask me to clarify first using request_clarification.',
+        sessionId,
+        selectedSources: { tables: ['backorders_dataset'], document_ids: [] },
+      });
+      createdWorkflowIds.push(t1.workflow_id);
+      assert.equal(t1.status, 'CLARIFICATION_REQUIRED');
+
+      let t2SawClarifyToolInDef = false;
+      let t2Call = 0;
+      let t2SawDisallowedGuard = false;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              prefers_clarification: true,
+              expanded_queries: ['policy conflict'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          if (systemPrompt.includes('"name":"request_clarification"')) {
+            t2SawClarifyToolInDef = true;
+          }
+          t2Call += 1;
+          if (t2Call === 1) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [{ tool_name: 'request_clarification', args: { conflict_summary: 'Loop attempt' } }],
+            });
+          }
+          if (userPrompt.includes('CLARIFICATION_DISALLOWED_IN_TURN2')) t2SawDisallowedGuard = true;
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [
+              {
+                tool_name: 'stage_action_plan',
+                args: {
+                  mutations: [
+                    {
+                      table_name: 'backorders_dataset',
+                      operation: 'update',
+                      row_identifier: testBoPass.backorder_id,
+                      updates: { fulfillment_status: 'Allocated' },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const t2 = await resolveSocraticWorkflow({
+        workflowId: t1.workflow_id,
+        businessId: VELOURA_WS_ID,
+        selectedOptions: { q1: 'opt_a' },
+      });
+      assert.equal(t2SawClarifyToolInDef, false, 'Turn 2 must hide request_clarification from tool definitions');
+      assert.equal(t2SawDisallowedGuard, true, 'Turn 2 must block request_clarification if emitted anyway');
+      assert.equal(t2.status, 'PREVIEW_READY');
+      assert.equal(t2.hitl_tier, 'action_preview');
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
 });

@@ -470,8 +470,12 @@ async function runWorkspaceAgent({
   }
 
   const allowActionTools = !isCustomer && gate.mode === 'ACTION';
+  const isTurn2Resolution = Boolean(resolutionWorkflowId);
   const activeTools = allowActionTools
-    ? [...READ_TOOLS, ...ACTION_TOOLS]
+    ? [
+        ...READ_TOOLS,
+        ...ACTION_TOOLS.filter((t) => !isTurn2Resolution || t.name !== 'request_clarification'),
+      ]
     : [...READ_TOOLS];
 
   const observedChunks = Array.isArray(initialObservedChunks)
@@ -884,6 +888,20 @@ async function runWorkspaceAgent({
       const args = termCall.args || {};
 
       if (termCall.tool_name === 'request_clarification') {
+        // Guard 2: Never re-ask Turn 1 clarification after user already selected an option in Turn 2
+        if (isTurn2Resolution) {
+          if (step < MAX_STEPS) {
+            stepObservations.push({
+              step,
+              results: [{
+                guard: 'CLARIFICATION_DISALLOWED_IN_TURN2',
+                message: 'The user has already resolved Turn 1 clarification. Do NOT call request_clarification again. Call stage_action_plan with the exact mutations/emails honoring the selected option.',
+              }],
+            });
+            continue;
+          }
+          break;
+        }
         const wfId = crypto.randomUUID();
         const rawCits =
           Array.isArray(args.citations) && args.citations.length > 0
@@ -951,6 +969,22 @@ async function runWorkspaceAgent({
       }
 
       if (termCall.tool_name === 'stage_action_plan') {
+        const plannedMutations = Array.isArray(args.mutations) ? args.mutations : [];
+        const plannedEmails = Array.isArray(args.emails) ? args.emails : [];
+        // Guard 1: Reject empty/no-op action plans (e.g., stripped by fallback Zod repair)
+        if (plannedMutations.length === 0 && plannedEmails.length === 0) {
+          if (step < MAX_STEPS) {
+            stepObservations.push({
+              step,
+              results: [{
+                guard: 'EMPTY_ACTION_PLAN_REJECTED',
+                message: 'stage_action_plan requires at least 1 validated mutation or email draft. Re-emit stage_action_plan with exact mutations and/or emails.',
+              }],
+            });
+            continue;
+          }
+          break;
+        }
         const rawCits =
           Array.isArray(args.citations) && args.citations.length > 0
             ? args.citations
@@ -963,8 +997,8 @@ async function runWorkspaceAgent({
           workflowId: resolutionWorkflowId || null,
           workflowType: args.workflow_type || null,
           prompt,
-          mutations: Array.isArray(args.mutations) ? args.mutations : [],
-          emails: Array.isArray(args.emails) ? args.emails : [],
+          mutations: plannedMutations,
+          emails: plannedEmails,
           citations: finalCitations,
           workingSet,
           observedRowsByTable,
