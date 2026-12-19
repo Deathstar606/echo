@@ -12,11 +12,17 @@ const { formatWorkingSetForPrompt } = require('./workingSetStore');
 
 const IntentGateSchema = z.object({
   mode: z.enum(['READ_ONLY', 'ACTION']),
+  prefers_clarification: z.boolean().default(false),
   expanded_queries: z.array(z.string().min(1)).min(1).max(3),
   explicitly_requests_email: z.boolean().default(false),
   explicit_rule_references: z.array(z.string()).default([]),
   mentions_unselected_source: z.string().nullable().optional(),
 });
+
+const GOVERNANCE_ACTION_RE =
+  /\b(?:allocate|update|modify|mutate|process|fulfill|deduct|hold|approve|cancel|import|sync|draft\s+email|send\s+email|policy\s+conflict|conflict|option\s*[ab12]|override\s+(?:the\s+)?(?:buffer|rule|policy)|stage\s+changes)\b/i;
+const CLARIFY_DEFERRAL_RE =
+  /\b(?:clarify|clarification|request_clarification|ask\s+me|do\s+not\s+stage|don'?t\s+stage|before\s+(?:staging|updating|applying|modifying)|which\s+option|should\s+we\s*\(?[a1]\)?)\b/i;
 
 async function enrichTableFlags(workspaceId, tables = []) {
   if (!Array.isArray(tables) || tables.length === 0) return [];
@@ -196,8 +202,9 @@ async function runIntentGate({
   const systemPrompt = [
     'You are an intent classifier and query expander for a workspace operations assistant.',
     'Classify the request strictly as:',
-    '- READ_ONLY: answering questions, checking/filtering/joining data, cross-checking documents, or inspecting rules WITHOUT modifying table rows or drafting/sending emails.',
-    '- ACTION: creating, updating, deleting table rows, importing/syncing document rows into a table, or drafting/sending emails.',
+    '- READ_ONLY: answering questions, checking/filtering/joining data, cross-checking documents, or inspecting rules WITHOUT modifying table rows, drafting/sending emails, or resolving policy conflicts before action.',
+    '- ACTION: creating, updating, deleting table rows, importing/syncing document rows into a table, drafting/sending emails, OR evaluating policy conflicts/options prior to applying mutations (including requests saying "do not stage changes yet — clarify first").',
+    'Set prefers_clarification=true when the user asks to surface conflicts/options or pause for clarification before staging mutations.',
     'Output 1-3 concise expanded_queries translating vague wording into domain/table/policy terms.',
     'Set explicitly_requests_email=true ONLY when the user explicitly asks to draft, notify, message, or send emails.',
     'List any explicit rule/policy mentions in explicit_rule_references (e.g., ["buffer rule"]).',
@@ -227,7 +234,15 @@ async function runIntentGate({
   });
 
   const data = gateResult.data || {};
-  const mode = isCustomer ? 'READ_ONLY' : data.mode === 'ACTION' ? 'ACTION' : 'READ_ONLY';
+  const governanceDeferral =
+    !isCustomer && GOVERNANCE_ACTION_RE.test(cleanPrompt) && CLARIFY_DEFERRAL_RE.test(cleanPrompt);
+  const prefersClarification =
+    !isCustomer && (Boolean(data.prefers_clarification) || governanceDeferral);
+  const mode = isCustomer
+    ? 'READ_ONLY'
+    : data.mode === 'ACTION' || prefersClarification
+      ? 'ACTION'
+      : 'READ_ONLY';
   const expandedQueries = Array.isArray(data.expanded_queries) && data.expanded_queries.length > 0
     ? data.expanded_queries.slice(0, 3)
     : [cleanPrompt];
@@ -238,25 +253,26 @@ async function runIntentGate({
 
   // 4. Two-Mode Workspace Rules Injection
   let injectedRules = [];
-  let rulesMode = 'READ_TITLES_ONLY';
+  let rulesMode = 'titles_only';
 
   if (mode === 'ACTION') {
     injectedRules = await fetchRulesByIdsOrTitles(businessId, {
       includeAllActive: true,
       searchQuery: cleanPrompt,
     }).catch(() => []);
-    rulesMode = 'ACTION_FORCED';
+    rulesMode = 'force_injected';
   } else if (explicitRuleReferences.length > 0) {
     injectedRules = await fetchRulesByIdsOrTitles(businessId, {
       titleQueries: explicitRuleReferences,
       searchQuery: cleanPrompt,
     }).catch(() => []);
-    rulesMode = injectedRules.length > 0 ? 'READ_PREFETCHED_MATCHED' : 'READ_TITLES_ONLY';
+    rulesMode = injectedRules.length > 0 ? 'on_demand_fetched' : 'titles_only';
   }
 
   return {
     shortCircuit: false,
     mode,
+    prefersClarification,
     expandedQueries,
     explicitlyRequestsEmail,
     explicitRuleReferences,

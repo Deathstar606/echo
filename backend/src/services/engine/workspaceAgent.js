@@ -66,7 +66,7 @@ const READ_TOOLS = [
   {
     name: 'run_sql_query',
     description:
-      'Execute a single read-only PostgreSQL SELECT query (joins, arithmetic, aggregations allowed) against selected workspace tables. Optionally update the pinned multi-table working set.',
+      'Execute a single read-only PostgreSQL SELECT query against selected workspace tables. When joining >=2 tables, ALWAYS include each joined table PK in SELECT (alias colliding PKs as <table_name>_<pk_col>). When narrowing an existing working set against a doc/rule, pass update_working_set: { mode: "narrow", table_name, active_ids, excluded_rows }.',
     args_schema: {
       sql: 'string (PostgreSQL SELECT only)',
       update_working_set:
@@ -158,7 +158,7 @@ function sanitizeCustomerReply(rawText, allTables = [], customerContext = {}) {
 }
 
 function formatRulesBlock(gate) {
-  if (gate.rulesMode === 'ACTION_FORCED') {
+  if (gate.rulesMode === 'force_injected') {
     if (!Array.isArray(gate.injectedRules) || gate.injectedRules.length === 0) {
       return 'ACTIVE WORKSPACE RULES (MANDATORY CONSTRAINTS): None configured.';
     }
@@ -319,8 +319,18 @@ function buildCandidateJoinHints(tables = []) {
   return hints.length > 0 ? `CANDIDATE_JOIN_HINTS: ${hints.join('; ')}` : '';
 }
 
+function buildTableSamplesBlock(tables = []) {
+  if (!Array.isArray(tables) || tables.length === 0 || tables.length > 6) return '';
+  const lines = [];
+  for (const t of tables) {
+    if (!t?.table_name || !Array.isArray(t.sample_rows) || t.sample_rows.length === 0) continue;
+    const samples = t.sample_rows.slice(0, 2).map(compactSampleRow);
+    lines.push(`${t.table_name}: ${JSON.stringify(samples)}`);
+  }
+  return lines.length > 0 ? `TABLE SAMPLE ROWS:\n${lines.join('\n')}` : '';
+}
+
 function formatTablesForCachePrompt(tables = []) {
-  const includeSamples = Array.isArray(tables) && tables.length <= 6;
   return (Array.isArray(tables) ? tables : []).map((t) => {
     if (!t || typeof t !== 'object') return t;
     if (t.columns && !t.columns_profile) return t;
@@ -337,24 +347,33 @@ function formatTablesForCachePrompt(tables = []) {
         if (c.numeric_stats && (c.numeric_stats.min !== null || c.numeric_stats.max !== null)) entry.range = [c.numeric_stats.min, c.numeric_stats.max];
         return entry;
       });
-    const samples = includeSamples && Array.isArray(t.sample_rows) && t.sample_rows.length > 0
-      ? t.sample_rows.slice(0, 2).map(compactSampleRow)
-      : undefined;
     return {
       table: t.table_name,
       pk: t.primary_key_column || 'id',
       row_count: Number(t.row_count || 0),
       ...(t.email_column ? { email_column: t.email_column } : {}),
       columns: filteredCols,
-      ...(samples ? { samples } : {}),
     };
   });
 }
 
-function pickTableRowId(row, tbl, pkCol, fallbackIdx, isPrimary, highlightedRows) {
+function pickTableRowId(row, tbl, pkCol, fallbackIdx, isPrimary, highlightedRows, tableMeta = null) {
   const singular = tbl.endsWith('s') && tbl.length > 2 ? tbl.slice(0, -1) : tbl;
-  const raw = row?.[pkCol] ?? row?.[`${tbl}_${pkCol}`] ?? row?.[`${singular}_${pkCol}`];
-  if (raw !== undefined && raw !== null && String(raw).trim() !== '') return String(raw).trim();
+  const aliased = row?.[`${tbl}_${pkCol}`] ?? row?.[`${tbl}.${pkCol}`] ?? row?.[`${singular}_${pkCol}`];
+  if (aliased !== undefined && aliased !== null && String(aliased).trim() !== '') return String(aliased).trim();
+  const direct = row?.[pkCol];
+  if (direct !== undefined && direct !== null && String(direct).trim() !== '' && (isPrimary || pkCol !== 'id')) {
+    return String(direct).trim();
+  }
+  const cols = Array.isArray(tableMeta?.columns_profile) ? tableMeta.columns_profile : [];
+  for (const c of cols) {
+    const col = c?.column_name;
+    if (!col || col === pkCol || SKIP_SAMPLE_COLS.has(col.toLowerCase())) continue;
+    if (c.semantic_role === 'identifier' || /^(?:name|title|sku|sku_code|code)$/i.test(col)) {
+      const v = row?.[col];
+      if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();
+    }
+  }
   if (isPrimary) {
     const hId = highlightedRows?.[fallbackIdx]?.row_identifier;
     if (hId !== undefined && hId !== null && String(hId).trim() !== '') return String(hId).trim();
@@ -368,18 +387,19 @@ function buildAutoHydratedWorkingSetPatch(tablesUsed = [], rows = [], highlighte
   const links = [];
   if (tablesUsed.length === 0 || rows.length === 0) return { tables, links };
 
-  const pkByTable = new Map(tablesUsed.map((tbl) => [tbl, allowedTables.find((t) => t.table_name === tbl)?.primary_key_column || 'id']));
+  const metaByTable = new Map(tablesUsed.map((tbl) => [tbl, allowedTables.find((t) => t.table_name === tbl) || null]));
+  const pkByTable = new Map(tablesUsed.map((tbl) => [tbl, metaByTable.get(tbl)?.primary_key_column || 'id']));
   const activeByTable = new Map(tablesUsed.map((tbl) => [tbl, new Map()]));
   const primaryTbl = tablesUsed[0];
 
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
-    const primaryId = pickTableRowId(row, primaryTbl, pkByTable.get(primaryTbl), i, true, highlightedRows);
+    const primaryId = pickTableRowId(row, primaryTbl, pkByTable.get(primaryTbl), i, true, highlightedRows, metaByTable.get(primaryTbl));
     if (primaryId) activeByTable.get(primaryTbl).set(primaryId, { id: primaryId, summary: row });
 
     for (let k = 1; k < tablesUsed.length; k += 1) {
       const tbl = tablesUsed[k];
-      const secId = pickTableRowId(row, tbl, pkByTable.get(tbl), i, false, highlightedRows);
+      const secId = pickTableRowId(row, tbl, pkByTable.get(tbl), i, false, highlightedRows, metaByTable.get(tbl));
       if (!secId) continue;
       activeByTable.get(tbl).set(secId, { id: secId, summary: row });
       if (primaryId && links.length < 100) {
@@ -466,6 +486,8 @@ async function runWorkspaceAgent({
   const stepObservations = [];
   let unselectedHint = null;
   let stepsExecuted = 0;
+  let dynamicRulesMode = gate.rulesMode;
+  const tableSamplesText = buildTableSamplesBlock(gate.allowedTables);
 
   const allowedTableNames = gate.allowedTables.map((t) => t.table_name);
   const workspaceTableNames = gate.allTables.map((t) => t.table_name);
@@ -500,6 +522,12 @@ async function runWorkspaceAgent({
       isCustomer && customerContext && Object.keys(customerContext).length > 0
         ? `CUSTOMER CONTEXT: ${JSON.stringify(customerContext)}`
         : '',
+      gate.prefersClarification
+        ? 'CLARIFICATION DIRECTIVE: Surface policy conflicts/options BEFORE staging writes. Call request_clarification (never reply in plain prose or stage writes prematurely).'
+        : '',
+      allowActionTools
+        ? 'ACTION MODE RULE: Never fulfill mutation, email-drafting, or conflict-clarification requests in plain prose final_answer. Always finish via stage_action_plan or request_clarification.'
+        : '',
       resolutionContextNote ? `SOCRATIC TURN 2 RESOLUTION:\n${resolutionContextNote}` : '',
     ].filter(Boolean);
 
@@ -514,17 +542,40 @@ async function runWorkspaceAgent({
       extraInstruction: extraParts.join('\n\n'),
     });
 
+    if (tableSamplesText) {
+      const insertAt = built.blocks.findIndex((b) => b.role === 'dynamic');
+      const sampleBlock = { id: 'table_samples', role: 'dynamic', kind: 'table_samples', protected: false, content: tableSamplesText };
+      if (insertAt >= 0) built.blocks.splice(insertAt, 0, sampleBlock);
+      else built.blocks.push(sampleBlock);
+    }
+
     const stepRes = await invokeStructuredLLM({
       promptBlocks: built.blocks,
       zodSchema: AgentStepSchema,
       modelTier: 'reasoning',
       stage: `engine_step_${step}`,
-      maxInputTokens: 4500,
+      maxInputTokens: 4150,
     });
 
     const parsed = stepRes.data;
 
     if (parsed.action === 'final_answer' && parsed.final_answer) {
+      // Blocker 1: Reject premature prose exit in ACTION mode; on MAX_STEPS fall through to CLARIFICATION_REQUIRED
+      if (allowActionTools && !unselectedHint) {
+        if (step < MAX_STEPS) {
+          stepObservations.push({
+            step,
+            results: [{
+              guard: 'ACTION_MODE_REQUIRED_TOOL',
+              message: gate.prefersClarification
+                ? 'You are in ACTION mode with clarification requested. Do NOT reply in prose. Invoke request_clarification with structured options.'
+                : 'You are in ACTION mode. Do NOT summarize mutations, emails, or policy conflicts in prose. Invoke stage_action_plan with exact validated mutations/emails, or invoke request_clarification if user resolution is needed.',
+            }],
+          });
+          continue;
+        }
+        break;
+      }
       const rawAnswer = String(parsed.final_answer.answer || '').trim();
       const verifiedCitations = verifyCitations(
         Array.isArray(parsed.final_answer.citations) && parsed.final_answer.citations.length > 0
@@ -578,7 +629,7 @@ async function runWorkspaceAgent({
         telemetry: {
           steps: stepsExecuted,
           latency_ms: Date.now() - startMs,
-          rules_mode: gate.rulesMode,
+          rules_mode: dynamicRulesMode,
           mode: gate.mode,
         },
       };
@@ -780,6 +831,9 @@ async function runWorkspaceAgent({
                 titleQueries: Array.isArray(args.title_queries) ? args.title_queries : [],
                 searchQuery: prompt,
               });
+              if (fetchedRules.length > 0 && dynamicRulesMode === 'titles_only') {
+                dynamicRulesMode = 'on_demand_fetched';
+              }
               for (const r of fetchedRules) {
                 if (Array.isArray(r.chunks)) {
                   for (const c of r.chunks) {
@@ -886,6 +940,13 @@ async function runWorkspaceAgent({
           conflicting_rows_count: workflow.conflicting_rows_count,
           socratic_questions: workflow.socratic_questions,
           citations: finalCitations,
+          telemetry: {
+            steps: stepsExecuted,
+            latency_ms: Date.now() - startMs,
+            rules_mode: dynamicRulesMode,
+            mode: gate.mode,
+            hitl_tier: 'clarification',
+          },
         };
       }
 
@@ -929,12 +990,82 @@ async function runWorkspaceAgent({
           outcomeSummary: `Staged preview ${preview.workflow_id} awaiting user confirmation.`,
         }).catch(() => {});
 
-        return preview;
+        return {
+          ...preview,
+          telemetry: {
+            steps: stepsExecuted,
+            latency_ms: Date.now() - startMs,
+            rules_mode: dynamicRulesMode,
+            mode: gate.mode,
+            hitl_tier: 'action_preview',
+          },
+        };
       }
     }
   }
 
-  // Force-termination safety summary if MAX_STEPS reached without terminal output
+  // Force-termination safety: in ACTION mode surface structured clarification; otherwise concise read summary
+  if (allowActionTools && !unselectedHint) {
+    const wfId = crypto.randomUUID();
+    const conflictSummary =
+      observedRowsFlat.length > 0
+        ? `Analyzed ${observedRowsFlat.length} row(s) across ${Object.keys(observedRowsByTable).join(', ')} but need confirmation on how to proceed before staging changes.`
+        : 'Could not finalize an action plan automatically. Please clarify how you would like to proceed.';
+    const socraticQuestions = [
+      {
+        question_id: 'q_proceed',
+        question_text: 'How should we handle this request?',
+        options: [
+          { option_id: 'opt_compliant', label: 'Apply only policy-compliant changes', rule_interpretation: 'Respect all active workspace rules and exclude conflicting rows.' },
+          { option_id: 'opt_override', label: 'Override excluded rows', rule_interpretation: 'Proceed with all affected rows and override working-set exclusions.', allow_excluded_override: true },
+        ],
+      },
+    ];
+    const workflow = {
+      workflow_id: wfId,
+      business_id: businessId,
+      session_id: effectiveSessionId,
+      status: 'CLARIFICATION_REQUIRED',
+      hitl_tier: 'clarification',
+      engine_version: 'v2',
+      prompt,
+      conflict_summary: conflictSummary,
+      affected_rows_count: observedRowsFlat.length,
+      conflicting_rows_count: 0,
+      socratic_questions: socraticQuestions,
+      citations: observedCitations.slice(0, 8),
+      explicitly_requests_email: gate.explicitlyRequestsEmail,
+      selected_sources: selectedSources || null,
+      working_set_snapshot: workingSet,
+      observed_rows_by_table: observedRowsByTable,
+      observed_chunks: observedChunks,
+      target_entity: Object.keys(observedRowsByTable)[0] || allowedTableNames[0] || undefined,
+      updated_at: new Date().toISOString(),
+    };
+    await saveWorkflowState(workflow);
+    return {
+      status: 'CLARIFICATION_REQUIRED',
+      hitl_tier: 'clarification',
+      working_set: buildWorkingSetSummary(workingSet, unselectedHint),
+      workflow_id: wfId,
+      target_entity: workflow.target_entity,
+      matched_row_ids: observedHighlightedRows.map((h) => h.row_identifier),
+      conflict_summary: conflictSummary,
+      affected_rows_count: workflow.affected_rows_count,
+      conflicting_rows_count: 0,
+      socratic_questions: socraticQuestions,
+      citations: workflow.citations,
+      telemetry: {
+        steps: stepsExecuted,
+        latency_ms: Date.now() - startMs,
+        rules_mode: dynamicRulesMode,
+        mode: gate.mode,
+        hitl_tier: 'clarification',
+        forced_termination: true,
+      },
+    };
+  }
+
   const fallbackMessage = unselectedHint
     ? `This request references unselected workspace source(s): ${(unselectedHint.tables || []).join(', ')}. Please enable them in Sources to continue.`
     : observedRowsFlat.length > 0
@@ -955,6 +1086,8 @@ async function runWorkspaceAgent({
     telemetry: {
       steps: stepsExecuted,
       latency_ms: Date.now() - startMs,
+      rules_mode: dynamicRulesMode,
+      mode: gate.mode,
       forced_termination: true,
     },
   };
@@ -1060,16 +1193,18 @@ async function resolveSocraticWorkflow({
         unselectedCatalog: '',
         ruleTitlesIndex: [],
         injectedRules: forcedRules,
-        rulesMode: 'ACTION_FORCED',
+        rulesMode: 'force_injected',
+        prefersClarification: false,
       }
     : {
         ...baseGate,
         mode: 'ACTION',
+        prefersClarification: false,
         explicitlyRequestsEmail: Boolean(
           workflow.explicitly_requests_email || baseGate.explicitlyRequestsEmail
         ),
         injectedRules: forcedRules,
-        rulesMode: 'ACTION_FORCED',
+        rulesMode: 'force_injected',
       };
 
   const resolutionNote = [

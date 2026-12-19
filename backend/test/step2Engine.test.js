@@ -25,7 +25,12 @@ const {
   updateWorkingSet,
   compileActionPreview,
 } = require('../src/services/engine');
-const { buildCandidateJoinHints } = require('../src/services/engine/workspaceAgent');
+const {
+  buildCandidateJoinHints,
+  buildAutoHydratedWorkingSetPatch,
+} = require('../src/services/engine/workspaceAgent');
+const { runIntentGate } = require('../src/services/engine/intentGate');
+const { enforceTokenBudget } = require('../src/services/llm/tokenBudgetService');
 
 const VELOURA_WS_ID = '684a8863-5094-4c8b-9b15-c50c06335b7f';
 const COMPANY_POLICY_DOC_ID = '63b5beff-2226-4735-9a7d-fcafbb80eaa8';
@@ -228,7 +233,7 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
         sessionId: sessionRead,
         selectedSources: { tables: ['products'], document_ids: [] },
       });
-      assert.equal(plainRead.telemetry.rules_mode, 'READ_TITLES_ONLY');
+      assert.equal(plainRead.telemetry.rules_mode, 'titles_only');
       const agentPromptPlain = capturedPrompts[1].systemPrompt + '\n' + capturedPrompts[1].userPrompt;
       assert.ok(agentPromptPlain.includes('Inventory Safety Buffer Policy'));
       assert.equal(agentPromptPlain.includes(uniquePhrase), false, 'Plain read must NOT force-inject rule body');
@@ -262,7 +267,7 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
         sessionId: sessionRead,
         selectedSources: { tables: ['products'], document_ids: [] },
       });
-      assert.equal(ruleRead.telemetry.rules_mode, 'READ_PREFETCHED_MATCHED');
+      assert.equal(ruleRead.telemetry.rules_mode, 'on_demand_fetched');
       const agentPromptMatched = capturedPrompts[1].systemPrompt + '\n' + capturedPrompts[1].userPrompt;
       assert.ok(agentPromptMatched.includes(uniquePhrase), 'Matched rule body must be loaded on demand');
 
@@ -295,7 +300,7 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
         sessionId: sessionAction,
         selectedSources: { tables: ['products', 'backorders_dataset'], document_ids: [] },
       });
-      assert.equal(actionRes.telemetry.rules_mode, 'ACTION_FORCED');
+      assert.equal(actionRes.telemetry.rules_mode, 'force_injected');
       const agentPromptAction = capturedPrompts[1].systemPrompt + '\n' + capturedPrompts[1].userPrompt;
       assert.ok(agentPromptAction.includes(uniquePhrase), 'ACTION mode must force-inject active rules');
     } finally {
@@ -999,5 +1004,178 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
     assert.equal(zeroJoin.ok, true);
     assert.equal(zeroJoin.rowCount, 0);
     assert.ok(Array.isArray(zeroJoin.zero_row_join_hint) && zeroJoin.zero_row_join_hint.length === 2);
+  });
+
+  it('Test 10 (Blocker 1): ACTION mode rejects premature prose final_answer and preserves rules_mode on forced termination', async () => {
+    const sessionId = `${testSessionPrefix}-b1`;
+    try {
+      // 10a: Step 1 tries premature prose, Step 2 calls stage_action_plan
+      let stepCall = 0;
+      let sawGuard = false;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              expanded_queries: ['allocate order'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          stepCall += 1;
+          if (stepCall === 1) {
+            return makeMockOpenAIResponse({
+              action: 'final_answer',
+              final_answer: { answer: 'I will update that order for you in prose.', citations: [] },
+            });
+          }
+          if (userPrompt.includes('ACTION_MODE_REQUIRED_TOOL')) sawGuard = true;
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [
+              {
+                tool_name: 'stage_action_plan',
+                args: {
+                  mutations: [
+                    {
+                      table_name: 'backorders_dataset',
+                      operation: 'update',
+                      row_identifier: testBoPass.backorder_id,
+                      updates: { fulfillment_status: 'Approved' },
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const staged = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Update the test backorder status to Approved.',
+        sessionId,
+        selectedSources: { tables: ['backorders_dataset'], document_ids: [] },
+      });
+      createdWorkflowIds.push(staged.workflow_id);
+      assert.equal(sawGuard, true, 'Engine must push ACTION_MODE_REQUIRED_TOOL on premature prose');
+      assert.equal(staged.status, 'PREVIEW_READY');
+      assert.equal(staged.telemetry.rules_mode, 'force_injected');
+
+      // 10b: 4 consecutive prose exits -> forced CLARIFICATION_REQUIRED preserving rules_mode
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              expanded_queries: ['update order'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: { answer: 'Still just prose.', citations: [] },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const forced = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Update the test backorder status again.',
+        sessionId,
+        selectedSources: { tables: ['backorders_dataset'], document_ids: [] },
+      });
+      createdWorkflowIds.push(forced.workflow_id);
+      assert.equal(forced.status, 'CLARIFICATION_REQUIRED');
+      assert.equal(forced.hitl_tier, 'clarification');
+      assert.equal(forced.telemetry.rules_mode, 'force_injected');
+      assert.equal(forced.telemetry.forced_termination, true);
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+
+  it('Test 11 (Blocker 2): Conflict + deferral prompt routes to ACTION with prefersClarification and force_injected rules', async () => {
+    try {
+      setAdapterOverrides({
+        callOpenAICompatible: async () =>
+          makeMockOpenAIResponse({
+            mode: 'READ_ONLY', // Attempt to misclassify as READ_ONLY
+            prefers_clarification: false,
+            expanded_queries: ['policy conflict resolution'],
+            explicitly_requests_email: false,
+            explicit_rule_references: [],
+          }),
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const gate = await runIntentGate({
+        businessId: VELOURA_WS_ID,
+        prompt:
+          'Check policy conflicts before updating pending orders — do not stage changes yet, ask me to clarify which option to use.',
+        entity: 'user',
+        selectedSources: { tables: ['backorders_dataset'], document_ids: [] },
+      });
+      assert.equal(gate.mode, 'ACTION');
+      assert.equal(gate.prefersClarification, true);
+      assert.equal(gate.rulesMode, 'force_injected');
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+
+  it('Test 12 (Blocker 3): enforceTokenBudget drops table_samples first and keeps <= 4150 tokens without losing schema columns', () => {
+    const blocks = [
+      { id: 'system', role: 'static', kind: 'system', protected: true, content: 'SYS '.repeat(80) },
+      { id: 'meta', role: 'static', kind: 'table_metadata', protected: true, content: 'SCHEMA: products(id, name, stock, price) ' + 'x'.repeat(2000) },
+      { id: 'samples', role: 'dynamic', kind: 'table_samples', protected: false, content: 'SAMPLE_ROW_NOISE '.repeat(600) },
+      { id: 'chunks', role: 'dynamic', kind: 'rrf_chunks', protected: false, items: [{ raw_text: 'chunk 1 policy text' }, { raw_text: 'chunk 2 policy text' }, { raw_text: 'chunk 3 policy text' }], render: (items) => items.map((i) => i.raw_text).join('\n') },
+      { id: 'user', role: 'dynamic', kind: 'user_prompt', protected: true, content: 'Show stock levels' },
+    ];
+    const budgeted = enforceTokenBudget(blocks, 4150);
+    assert.ok(budgeted.estimatedTokens <= 4150);
+    assert.equal(budgeted.trimmed, true);
+    assert.ok(budgeted.trimLog.some((msg) => /table_samples/i.test(msg)));
+    const metaOut = budgeted.blocks.find((b) => b.id === 'meta');
+    assert.ok(metaOut.content.includes('products(id, name, stock, price)'));
+    const sampleOut = budgeted.blocks.find((b) => b.id === 'samples');
+    assert.equal(sampleOut.content, '');
+  });
+
+  it('Test 13 (Blocker 4): buildAutoHydratedWorkingSetPatch resolves aliased PKs and populates links', () => {
+    const patch = buildAutoHydratedWorkingSetPatch(
+      ['backorders_dataset', 'products'],
+      [
+        {
+          backorders_dataset_backorder_id: 'BO-900',
+          products_id: 'uuid-prod-1',
+          remaining_stock: 15,
+        },
+        {
+          backorders_dataset_backorder_id: 'BO-901',
+          products_id: 'uuid-prod-1',
+          remaining_stock: 5,
+        },
+      ],
+      [],
+      [
+        { table_name: 'backorders_dataset', primary_key_column: 'backorder_id', columns_profile: [] },
+        { table_name: 'products', primary_key_column: 'id', columns_profile: [] },
+      ]
+    );
+    assert.equal(patch.tables.backorders_dataset.active_rows.length, 2);
+    assert.equal(patch.tables.products.active_rows.length, 1);
+    assert.equal(patch.links.length, 2);
+    assert.equal(patch.links[0].from_id, 'BO-900');
+    assert.equal(patch.links[0].to_id, 'uuid-prod-1');
   });
 });

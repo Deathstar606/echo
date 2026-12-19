@@ -266,6 +266,19 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
   let trimmed = false;
   let measured = measureBlocks(workingBlocks);
 
+  // Stage 0: Drop unprotected table_samples first before touching chunks, memory, or SQL rows.
+  const sampleTrimThreshold = Math.min(limit, 3900);
+  if (measured.estimatedTokens > sampleTrimThreshold) {
+    const sampleBlock = workingBlocks.find((b) => b.kind === 'table_samples' && !b.protected);
+    if (sampleBlock && (sampleBlock.content || (Array.isArray(sampleBlock.items) && sampleBlock.items.length > 0))) {
+      sampleBlock.content = '';
+      if (Array.isArray(sampleBlock.items)) sampleBlock.items = [];
+      trimmed = true;
+      trimLog.push('Dropped table_samples block');
+      measured = measureBlocks(workingBlocks);
+    }
+  }
+
   // Stage 1: Drop lowest-ranked non-referenced RRF chunks first, keeping at least top 2.
   // Preserve explicitly referenced full-document coalesced chunks whenever present.
   if (measured.estimatedTokens > limit) {

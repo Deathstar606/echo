@@ -349,10 +349,20 @@ function validateMutationsAgainstWorkingSet(
     if (op === 'create') continue;
 
     const tbl = String(m?.table_name || '').trim();
-    const rowId = String(m?.row_identifier ?? '').trim();
+    const wsTable = tbl ? ws.tables[tbl] : null;
+    const rawIdent = m?.row_identifier;
+    const rowId =
+      rawIdent && typeof rawIdent === 'object'
+        ? String(
+            rawIdent[wsTable?.primary_key_column || 'id'] ??
+              rawIdent.id ??
+              rawIdent.row_identifier ??
+              Object.values(rawIdent).find((v) => v !== null && v !== undefined && String(v).trim() !== '') ??
+              ''
+          ).trim()
+        : String(rawIdent ?? '').trim();
     if (!tbl || !rowId) continue;
 
-    const wsTable = ws.tables[tbl];
     if (!wsTable) continue;
 
     const excludedEntry = wsTable.excluded_rows.find(
