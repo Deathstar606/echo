@@ -262,6 +262,33 @@ async function resolveTenantPredicate(clientOrSchemaFn, tableName, businessId) {
   );
 }
 
+const SCHEMA_ERROR_CODES = new Set(['42703', '42P01', '42883']);
+
+function buildSchemaDiagnostics(tableMetadataList = [], filterTables = null) {
+  const filterSet = Array.isArray(filterTables) && filterTables.length > 0
+    ? new Set(filterTables.map((t) => String(t).toLowerCase()))
+    : null;
+  const skipCols = new Set(['business_id', 'workspace_id', 'created_at', 'updated_at', 'images', 'description', 'notes']);
+  return (Array.isArray(tableMetadataList) ? tableMetadataList : [])
+    .filter((t) => t?.table_name && (!filterSet || filterSet.has(String(t.table_name).toLowerCase())))
+    .map((t) => {
+      const columns = (Array.isArray(t.columns_profile) ? t.columns_profile : [])
+        .map((c) => c.column_name)
+        .filter((c) => c && !skipCols.has(c.toLowerCase()));
+      const rawSample = Array.isArray(t.sample_rows) && t.sample_rows[0] ? t.sample_rows[0] : null;
+      const sample = {};
+      if (rawSample) {
+        for (const col of columns) {
+          const v = rawSample[col];
+          if (v === null || v === undefined) continue;
+          const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+          sample[col] = s.length > 40 ? `${s.slice(0, 37)}...` : s;
+        }
+      }
+      return { table: t.table_name, columns, sample };
+    });
+}
+
 /**
  * Validates a PostgreSQL SELECT query via AST, wraps every base table in a
  * tenant-scoped CTE, and executes inside a read-only transaction with timeout.
@@ -271,6 +298,7 @@ async function resolveTenantPredicate(clientOrSchemaFn, tableName, businessId) {
  *   sql: string,
  *   allowedTables?: string[],
  *   workspaceTables?: string[],
+ *   tableMetadataList?: Array<object>,
  *   maxRows?: number,
  *   statementTimeoutMs?: number,
  * }} params
@@ -280,6 +308,7 @@ async function executeSafeReadSql({
   sql,
   allowedTables = [],
   workspaceTables = [],
+  tableMetadataList = [],
   maxRows = 200,
   statementTimeoutMs = 5000,
 }) {
@@ -335,27 +364,46 @@ async function executeSafeReadSql({
   let executedSql = '';
   const schemasByTable = new Map();
 
-  const rows = await withReadOnlyTransaction(
-    async (client) => {
-      const tenantPredicates = new Map();
-      for (const tbl of canonicalTables) {
-        const { predicate, schema } = await resolveTenantPredicate(client, tbl, businessId);
-        tenantPredicates.set(tbl, predicate);
-        if (schema) schemasByTable.set(tbl, schema);
-      }
+  let rows = [];
+  try {
+    rows = await withReadOnlyTransaction(
+      async (client) => {
+        const tenantPredicates = new Map();
+        for (const tbl of canonicalTables) {
+          const { predicate, schema } = await resolveTenantPredicate(client, tbl, businessId);
+          tenantPredicates.set(tbl, predicate);
+          if (schema) schemasByTable.set(tbl, schema);
+        }
 
-      executedSql = wrapSqlWithTenantCtes(
-        cleanedSql,
-        root,
-        canonicalTables,
-        tenantPredicates,
-        safeMax
-      );
-      const res = await client.query(executedSql, [businessId]);
-      return Array.isArray(res.rows) ? res.rows.slice(0, safeMax) : [];
-    },
-    { statementTimeoutMs }
-  );
+        executedSql = wrapSqlWithTenantCtes(
+          cleanedSql,
+          root,
+          canonicalTables,
+          tenantPredicates,
+          safeMax
+        );
+        const res = await client.query(executedSql, [businessId]);
+        return Array.isArray(res.rows) ? res.rows.slice(0, safeMax) : [];
+      },
+      { statementTimeoutMs }
+    );
+  } catch (err) {
+    if (err && SCHEMA_ERROR_CODES.has(String(err.code || ''))) {
+      return {
+        ok: false,
+        code: 'SQL_SCHEMA_ERROR',
+        pg_code: String(err.code),
+        error: err.message,
+        schema_diagnostics: buildSchemaDiagnostics(tableMetadataList),
+        rows: [],
+        rowCount: 0,
+        tablesUsed: canonicalTables,
+        citations: [],
+        highlightedRows: [],
+      };
+    }
+    throw err;
+  }
 
   const primaryTable = canonicalTables[0] || null;
   const primarySchema = primaryTable ? schemasByTable.get(primaryTable) || null : null;
@@ -387,6 +435,9 @@ async function executeSafeReadSql({
     citations,
     highlightedRows,
     executedSql,
+    ...(canonicalTables.length >= 2 && rows.length === 0
+      ? { zero_row_join_hint: buildSchemaDiagnostics(tableMetadataList, canonicalTables) }
+      : {}),
   };
 }
 

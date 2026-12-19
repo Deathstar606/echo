@@ -25,6 +25,7 @@ const {
   updateWorkingSet,
   compileActionPreview,
 } = require('../src/services/engine');
+const { buildCandidateJoinHints } = require('../src/services/engine/workspaceAgent');
 
 const VELOURA_WS_ID = '684a8863-5094-4c8b-9b15-c50c06335b7f';
 const COMPANY_POLICY_DOC_ID = '63b5beff-2226-4735-9a7d-fcafbb80eaa8';
@@ -884,5 +885,119 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
     } finally {
       setAdapterOverrides(null);
     }
+  });
+
+  it('Test 8 (Patch A): Auto-hydrates working_set active counts and links when LLM omits update_working_set', async () => {
+    const sessionId = `${testSessionPrefix}-autohydrate`;
+    let stepCall = 0;
+    try {
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'READ_ONLY',
+              expanded_queries: ['backorders linked to products'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          stepCall += 1;
+          if (stepCall === 1) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [
+                {
+                  tool_name: 'run_sql_query',
+                  args: {
+                    sql: `SELECT b.backorder_id, b.product_name, p.id AS product_id, p.stock
+                          FROM backorders_dataset b
+                          JOIN products p ON p.name = b.product_name
+                          WHERE b.backorder_id IN ('${testBoPass.backorder_id}', '${testBoFail.backorder_id}')`,
+                    // Intentionally OMIT update_working_set!
+                  },
+                },
+              ],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: { answer: 'Returned 2 joined rows.', citations: [] },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const res = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Show our test backorders with current stock.',
+        sessionId,
+        selectedSources: { tables: ['backorders_dataset', 'products'], document_ids: [] },
+      });
+
+      assert.equal(res.status, 'CONVERSATIONAL');
+      assert.equal(res.working_set.active_count_by_table.backorders_dataset, 2);
+      assert.equal(res.working_set.active_count_by_table.products, 1);
+      assert.equal(res.working_set.links_count, 2);
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+
+  it('Test 9 (Patch B): Dynamic join hints from value overlap + 42703 & 0-row join diagnostics', async () => {
+    const hints = buildCandidateJoinHints([
+      {
+        table_name: 'shipments',
+        columns_profile: [{ column_name: 'shipment_id' }, { column_name: 'item_label' }],
+        sample_rows: [{ shipment_id: 'SH-1', item_label: 'Merino Knit Sweater' }],
+      },
+      {
+        table_name: 'catalog',
+        columns_profile: [{ column_name: 'sku' }, { column_name: 'title' }],
+        sample_rows: [{ sku: 'MK-01', title: 'Merino Knit Sweater' }],
+      },
+    ]);
+    assert.match(hints, /shipments\.item_label\s*=\s*catalog\.title\s*\(value overlap\)/);
+
+    const metaList = [
+      {
+        table_name: 'products',
+        columns_profile: [{ column_name: 'id' }, { column_name: 'name' }, { column_name: 'stock' }],
+        sample_rows: [{ id: 'p-1', name: 'Sample Coat', stock: 42 }],
+      },
+      {
+        table_name: 'backorders_dataset',
+        columns_profile: [{ column_name: 'backorder_id' }, { column_name: 'product_name' }],
+        sample_rows: [{ backorder_id: 'BO-1', product_name: 'Sample Coat' }],
+      },
+    ];
+
+    const schemaErr = await executeSafeReadSql({
+      businessId: VELOURA_WS_ID,
+      sql: 'SELECT nonexistent_col_xyz FROM products',
+      allowedTables: ['products', 'backorders_dataset'],
+      workspaceTables: ['products', 'backorders_dataset'],
+      tableMetadataList: metaList,
+    });
+    assert.equal(schemaErr.ok, false);
+    assert.equal(schemaErr.code, 'SQL_SCHEMA_ERROR');
+    assert.equal(schemaErr.pg_code, '42703');
+    assert.ok(Array.isArray(schemaErr.schema_diagnostics) && schemaErr.schema_diagnostics.length === 2);
+    assert.ok(schemaErr.schema_diagnostics[0].columns.includes('stock'));
+
+    const zeroJoin = await executeSafeReadSql({
+      businessId: VELOURA_WS_ID,
+      sql: `SELECT b.backorder_id, p.name
+            FROM backorders_dataset b
+            JOIN products p ON p.name = b.sku_code
+            WHERE 1 = 1`,
+      allowedTables: ['backorders_dataset', 'products'],
+      workspaceTables: ['backorders_dataset', 'products'],
+      tableMetadataList: metaList,
+    });
+    assert.equal(zeroJoin.ok, true);
+    assert.equal(zeroJoin.rowCount, 0);
+    assert.ok(Array.isArray(zeroJoin.zero_row_join_hint) && zeroJoin.zero_row_join_hint.length === 2);
   });
 });

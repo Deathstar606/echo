@@ -260,7 +260,67 @@ function normalizeSelectedOptionEntries(selectedOptions, questions = []) {
   return chosen;
 }
 
+const SKIP_SAMPLE_COLS = new Set(['business_id', 'workspace_id', 'created_at', 'updated_at', 'images', 'description', 'notes', 'product_url', 'image_url']);
+const GENERIC_JOIN_COLS = new Set(['id', 'business_id', 'workspace_id', 'created_at', 'updated_at', 'status', 'name', 'type', 'category', 'description', 'notes', 'price', 'amount', 'total', 'quantity', 'stock', 'email']);
+
+function compactSampleRow(row = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(row || {})) {
+    if (v === null || v === undefined || SKIP_SAMPLE_COLS.has(k.toLowerCase())) continue;
+    const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    out[k] = s.length > 40 ? `${s.slice(0, 37)}...` : s;
+  }
+  return out;
+}
+
+function buildCandidateJoinHints(tables = []) {
+  if (!Array.isArray(tables) || tables.length < 2) return '';
+  const hints = [];
+  const seen = new Set();
+  const pushHint = (h) => { if (!seen.has(h) && hints.length < 6) { seen.add(h); hints.push(h); } };
+
+  for (let i = 0; i < tables.length; i += 1) {
+    for (let j = i + 1; j < tables.length; j += 1) {
+      const tA = tables[i], tB = tables[j];
+      const nameA = tA.table_name || tA.table, nameB = tB.table_name || tB.table;
+      if (!nameA || !nameB) continue;
+      const colsA = (tA.columns_profile || []).map((c) => c.column_name).filter((c) => c && !SKIP_SAMPLE_COLS.has(c.toLowerCase()));
+      const colsB = (tB.columns_profile || []).map((c) => c.column_name).filter((c) => c && !SKIP_SAMPLE_COLS.has(c.toLowerCase()));
+      const lowerB = new Map(colsB.map((c) => [c.toLowerCase(), c]));
+      for (const cA of colsA) {
+        const lc = cA.toLowerCase();
+        if (lowerB.has(lc) && !GENERIC_JOIN_COLS.has(lc)) pushHint(`${nameA}.${cA} = ${nameB}.${lowerB.get(lc)}`);
+      }
+      const sRowsA = Array.isArray(tA.sample_rows) ? tA.sample_rows : [];
+      const sRowsB = Array.isArray(tB.sample_rows) ? tB.sample_rows : [];
+      if (sRowsA.length > 0 && sRowsB.length > 0) {
+        const valSets = (rows, cols) => cols.map((col) => {
+          const vals = new Set();
+          for (const r of rows) {
+            const v = r?.[col];
+            if (v === null || v === undefined || typeof v === 'object' || typeof v === 'boolean') continue;
+            const norm = String(v).trim().toLowerCase();
+            if (norm.length >= 3 && norm.length <= 80 && !/^\d{1,3}$/.test(norm)) vals.add(norm);
+          }
+          return { col, vals };
+        }).filter((e) => e.vals.size > 0);
+        const setsA = valSets(sRowsA, colsA), setsB = valSets(sRowsB, colsB);
+        for (const a of setsA) {
+          for (const b of setsB) {
+            if (a.col.toLowerCase() === b.col.toLowerCase()) continue;
+            for (const v of a.vals) {
+              if (b.vals.has(v)) { pushHint(`${nameA}.${a.col} = ${nameB}.${b.col} (value overlap)`); break; }
+            }
+          }
+        }
+      }
+    }
+  }
+  return hints.length > 0 ? `CANDIDATE_JOIN_HINTS: ${hints.join('; ')}` : '';
+}
+
 function formatTablesForCachePrompt(tables = []) {
+  const includeSamples = Array.isArray(tables) && tables.length <= 6;
   return (Array.isArray(tables) ? tables : []).map((t) => {
     if (!t || typeof t !== 'object') return t;
     if (t.columns && !t.columns_profile) return t;
@@ -271,45 +331,68 @@ function formatTablesForCachePrompt(tables = []) {
         return n && n !== 'business_id' && n !== 'workspace_id' && n !== 'created_at' && n !== 'updated_at';
       })
       .map((c) => {
-        const entry = {
-          name: c.column_name,
-          type: c.data_type || 'string',
-        };
+        const entry = { name: c.column_name, type: c.data_type || 'string' };
         if (c.semantic_role && c.semantic_role !== 'general') entry.role = c.semantic_role;
-        if (Array.isArray(c.categorical_values) && c.categorical_values.length > 0) {
-          entry.ex = c.categorical_values.slice(0, 6);
-        }
-        if (c.numeric_stats && (c.numeric_stats.min !== null || c.numeric_stats.max !== null)) {
-          entry.range = [c.numeric_stats.min, c.numeric_stats.max];
-        }
+        if (Array.isArray(c.categorical_values) && c.categorical_values.length > 0) entry.ex = c.categorical_values.slice(0, 6);
+        if (c.numeric_stats && (c.numeric_stats.min !== null || c.numeric_stats.max !== null)) entry.range = [c.numeric_stats.min, c.numeric_stats.max];
         return entry;
       });
+    const samples = includeSamples && Array.isArray(t.sample_rows) && t.sample_rows.length > 0
+      ? t.sample_rows.slice(0, 2).map(compactSampleRow)
+      : undefined;
     return {
       table: t.table_name,
       pk: t.primary_key_column || 'id',
       row_count: Number(t.row_count || 0),
       ...(t.email_column ? { email_column: t.email_column } : {}),
       columns: filteredCols,
+      ...(samples ? { samples } : {}),
     };
   });
 }
 
-function buildCompactRowsMap(tablesUsed = [], rows = [], allowedTables = []) {
-  const map = {};
-  if (tablesUsed.length === 0 || rows.length === 0) return map;
-  for (const tbl of tablesUsed) {
-    const pkCol =
-      allowedTables.find((t) => t.table_name === tbl)?.primary_key_column || 'id';
-    map[tbl] = rows.map((r, idx) => {
-      const explicit = r?.[pkCol];
-      const id =
-        explicit !== undefined && explicit !== null && String(explicit).trim()
-          ? String(explicit).trim()
-          : String(resolveRowIdentifier(r, idx + 1));
-      return { id, summary: r };
-    });
+function pickTableRowId(row, tbl, pkCol, fallbackIdx, isPrimary, highlightedRows) {
+  const singular = tbl.endsWith('s') && tbl.length > 2 ? tbl.slice(0, -1) : tbl;
+  const raw = row?.[pkCol] ?? row?.[`${tbl}_${pkCol}`] ?? row?.[`${singular}_${pkCol}`];
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') return String(raw).trim();
+  if (isPrimary) {
+    const hId = highlightedRows?.[fallbackIdx]?.row_identifier;
+    if (hId !== undefined && hId !== null && String(hId).trim() !== '') return String(hId).trim();
+    return String(resolveRowIdentifier(row, fallbackIdx + 1));
   }
-  return map;
+  return '';
+}
+
+function buildAutoHydratedWorkingSetPatch(tablesUsed = [], rows = [], highlightedRows = [], allowedTables = []) {
+  const tables = {};
+  const links = [];
+  if (tablesUsed.length === 0 || rows.length === 0) return { tables, links };
+
+  const pkByTable = new Map(tablesUsed.map((tbl) => [tbl, allowedTables.find((t) => t.table_name === tbl)?.primary_key_column || 'id']));
+  const activeByTable = new Map(tablesUsed.map((tbl) => [tbl, new Map()]));
+  const primaryTbl = tablesUsed[0];
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const primaryId = pickTableRowId(row, primaryTbl, pkByTable.get(primaryTbl), i, true, highlightedRows);
+    if (primaryId) activeByTable.get(primaryTbl).set(primaryId, { id: primaryId, summary: row });
+
+    for (let k = 1; k < tablesUsed.length; k += 1) {
+      const tbl = tablesUsed[k];
+      const secId = pickTableRowId(row, tbl, pkByTable.get(tbl), i, false, highlightedRows);
+      if (!secId) continue;
+      activeByTable.get(tbl).set(secId, { id: secId, summary: row });
+      if (primaryId && links.length < 100) {
+        links.push({ from_table: primaryTbl, from_id: primaryId, to_table: tbl, to_id: secId, via_column: 'join' });
+      }
+    }
+  }
+
+  for (const tbl of tablesUsed) {
+    const entries = Array.from(activeByTable.get(tbl).values());
+    if (entries.length > 0) tables[tbl] = { primary_key_column: pkByTable.get(tbl), active_rows: entries, excluded_rows: [] };
+  }
+  return { tables, links };
 }
 
 async function runWorkspaceAgent({
@@ -400,10 +483,12 @@ async function runWorkspaceAgent({
             .join(', ')}`
         : 'SELECTED DOCS: None selected.';
 
+    const joinHintsLine = buildCandidateJoinHints(gate.allowedTables);
     const extraParts = [
       `RESPONSE CONTRACT: Return strict JSON matching { "thought"?: string, "action": "call_tools"|"final_answer", "tool_calls"?: [{ "tool_name", "args" }], "final_answer"?: { "answer", "category"?, "missing_information"?, "citations"?, "unselected_sources_hint"? } }.`,
       `EXECUTION MODE: ${gate.mode}${isCustomer ? ' (CUSTOMER READ-ONLY — NEVER reveal internal table names, raw SQL column names, internal emails, or other customers PII)' : ''}.`,
       selectedDocsLine,
+      joinHintsLine,
       formatRulesBlock(gate),
       formatWorkingSetForPrompt(workingSet, 400),
       gate.unselectedCatalog
@@ -530,6 +615,7 @@ async function runWorkspaceAgent({
                 sql: args.sql,
                 allowedTables: allowedTableNames,
                 workspaceTables: workspaceTableNames,
+                tableMetadataList: gate.allowedTables,
                 maxRows: args.max_rows || 200,
               });
 
@@ -548,6 +634,16 @@ async function runWorkspaceAgent({
                   message: sqlRes.message,
                 };
               }
+              if (!sqlRes.ok && sqlRes.code === 'SQL_SCHEMA_ERROR') {
+                return {
+                  tool_name: 'run_sql_query',
+                  ok: false,
+                  code: 'SQL_SCHEMA_ERROR',
+                  pg_code: sqlRes.pg_code,
+                  error: sqlRes.error,
+                  schema_diagnostics: sqlRes.schema_diagnostics,
+                };
+              }
 
               for (const tbl of sqlRes.tablesUsed) {
                 observedRowsByTable[tbl] = sqlRes.rows;
@@ -556,9 +652,14 @@ async function runWorkspaceAgent({
               observedHighlightedRows.push(...sqlRes.highlightedRows);
               observedCitations.push(...sqlRes.citations);
 
-              // Update working set explicitly if requested, otherwise merge active rows automatically
-              if (args.update_working_set && typeof args.update_working_set === 'object') {
-                const uws = args.update_working_set;
+              // Honor explicit update_working_set when non-empty; otherwise deterministically auto-hydrate
+              const uws = args.update_working_set;
+              const hasExplicitUws =
+                uws &&
+                typeof uws === 'object' &&
+                ((Array.isArray(uws.active_ids) && uws.active_ids.length > 0) ||
+                  (Array.isArray(uws.excluded_rows) && uws.excluded_rows.length > 0));
+              if (hasExplicitUws) {
                 const targetTbl = uws.table_name || sqlRes.tablesUsed[0];
                 if (targetTbl) {
                   const targetPkCol =
@@ -571,42 +672,36 @@ async function runWorkspaceAgent({
                     }
                     return String(resolveRowIdentifier(r, i + 1));
                   };
-                  const rowById = new Map(
-                    sqlRes.rows.map((r, i) => [pickId(r, i), r])
-                  );
+                  const rowById = new Map(sqlRes.rows.map((r, i) => [pickId(r, i), r]));
                   const activeRows = Array.isArray(uws.active_ids)
-                    ? uws.active_ids.map((id) => ({
-                        id: String(id),
-                        summary: rowById.get(String(id)) || {},
-                      }))
-                    : sqlRes.rows.slice(0, 100).map((r, i) => ({
-                        id: pickId(r, i),
-                        summary: r,
-                      }));
-                  const hasAnyEntries =
-                    activeRows.length > 0 ||
-                    (Array.isArray(uws.excluded_rows) && uws.excluded_rows.length > 0);
-                  if (hasAnyEntries) {
-                    workingSet = await updateWorkingSet(businessId, effectiveSessionId, {
-                      mode: uws.mode || 'merge',
-                      tables: {
-                        [targetTbl]: {
-                          primary_key_column: targetPkCol,
-                          active_rows: activeRows,
-                          excluded_rows: Array.isArray(uws.excluded_rows)
-                            ? uws.excluded_rows
-                            : [],
-                        },
+                    ? uws.active_ids.map((id) => ({ id: String(id), summary: rowById.get(String(id)) || {} }))
+                    : sqlRes.rows.slice(0, 100).map((r, i) => ({ id: pickId(r, i), summary: r }));
+                  workingSet = await updateWorkingSet(businessId, effectiveSessionId, {
+                    mode: uws.mode || 'merge',
+                    tables: {
+                      [targetTbl]: {
+                        primary_key_column: targetPkCol,
+                        active_rows: activeRows,
+                        excluded_rows: Array.isArray(uws.excluded_rows) ? uws.excluded_rows : [],
                       },
-                      links: Array.isArray(uws.links) ? uws.links : [],
-                    });
-                  }
+                    },
+                    links: Array.isArray(uws.links) ? uws.links : [],
+                  });
                 }
-              } else if (sqlRes.rows.length > 0 && sqlRes.tablesUsed.length > 0) {
-                workingSet = await updateWorkingSet(businessId, effectiveSessionId, {
-                  mode: 'merge',
-                  tables: buildCompactRowsMap(sqlRes.tablesUsed, sqlRes.rows.slice(0, 100), gate.allowedTables),
-                });
+              } else if (sqlRes.rows.length > 0 || sqlRes.highlightedRows.length > 0) {
+                const autoPatch = buildAutoHydratedWorkingSetPatch(
+                  sqlRes.tablesUsed,
+                  sqlRes.rows.slice(0, 100),
+                  sqlRes.highlightedRows,
+                  gate.allowedTables
+                );
+                if (Object.keys(autoPatch.tables).length > 0) {
+                  workingSet = await updateWorkingSet(businessId, effectiveSessionId, {
+                    mode: 'merge',
+                    tables: autoPatch.tables,
+                    links: autoPatch.links,
+                  });
+                }
               }
 
               return {
@@ -615,6 +710,7 @@ async function runWorkspaceAgent({
                 tables_used: sqlRes.tablesUsed,
                 row_count: sqlRes.rowCount,
                 rows: sqlRes.rows.slice(0, 60),
+                ...(sqlRes.zero_row_join_hint ? { zero_row_join_hint: sqlRes.zero_row_join_hint } : {}),
               };
             } catch (err) {
               return {
@@ -1054,4 +1150,6 @@ module.exports = {
   confirmWorkspaceOperation,
   generateWorkspaceCustomerReply,
   sanitizeCustomerReply,
+  buildCandidateJoinHints,
+  buildAutoHydratedWorkingSetPatch,
 };
