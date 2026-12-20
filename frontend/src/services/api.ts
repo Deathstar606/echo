@@ -672,10 +672,12 @@ export interface WorkspaceDocumentsResponse {
  * GET /api/workspace/documents?business_id={businessId}
  */
 export async function fetchWorkspaceDocuments(
-  businessId: string = getActiveBusinessId()
+  businessId: string = getActiveBusinessId(),
+  options?: { includeInactive?: boolean }
 ): Promise<WorkspaceDocumentsResponse> {
+  const qs = options?.includeInactive ? '&includeInactive=true' : '';
   return request<WorkspaceDocumentsResponse>(
-    `/api/workspace/documents?business_id=${encodeURIComponent(businessId)}`,
+    `/api/workspace/documents?business_id=${encodeURIComponent(businessId)}${qs}`,
     { method: 'GET' }
   );
 }

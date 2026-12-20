@@ -21,6 +21,7 @@ const {
   deleteWorkspaceRule,
 } = require('../src/services/rules/workspaceRulesService');
 const { runPhase4Migration } = require('../src/db/migrations/phase4_rules_and_working_set');
+const { verifyCitations } = require('../src/services/rag/crossRagService');
 
 async function requestJson(baseUrl, method, urlPath, body = null, headers = {}) {
   const res = await fetch(`${baseUrl}${urlPath}`, {
@@ -365,6 +366,65 @@ describe('Step 1 Foundation Layer (Live PostgreSQL)', () => {
       await query(
         `UPDATE workspace_document_chunks SET is_active = $3 WHERE workspace_id = $1 AND doc_id = $2;`,
         [targetWorkspaceId, targetDocId, targetDocOriginalIsActive]
+      ).catch(() => {});
+    }
+  });
+
+  it('GET /api/workspace/documents supports includeInactive=true with is_active/is_rule and verifyCitations drops fabricated sources', async () => {
+    const authHeaders = targetOwnerId ? { 'X-User-Id': String(targetOwnerId) } : {};
+    try {
+      const muteRes = await requestJson(
+        baseUrl,
+        'PATCH',
+        `/api/workspaces/${targetWorkspaceId}/documents/${targetDocId}/active`,
+        { is_active: false },
+        authHeaders
+      );
+      assert.equal(muteRes.status, 200);
+
+      const defaultList = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/workspace/documents?business_id=${targetWorkspaceId}`,
+        null,
+        authHeaders
+      );
+      assert.equal(defaultList.status, 200);
+      assert.equal(
+        defaultList.json.documents.some((d) => d.doc_id === targetDocId),
+        false,
+        'Default GET /api/workspace/documents must omit muted docs'
+      );
+
+      const allList = await requestJson(
+        baseUrl,
+        'GET',
+        `/api/workspace/documents?business_id=${targetWorkspaceId}&includeInactive=true`,
+        null,
+        authHeaders
+      );
+      assert.equal(allList.status, 200);
+      const mutedEntry = allList.json.documents.find((d) => d.doc_id === targetDocId);
+      assert.ok(mutedEntry, 'includeInactive=true must include muted docs');
+      assert.equal(mutedEntry.is_active, false);
+      assert.equal(typeof mutedEntry.is_rule, 'boolean');
+
+      const verified = verifyCitations(
+        [
+          { source_type: 'document', source_name: 'known.pdf', locator: 'p1', excerpt: 'ok' },
+          { source_type: 'document', source_name: 'ghost.pdf', locator: 'p9', excerpt: 'fake' },
+        ],
+        [{ source_type: 'document', source_name: 'known.pdf', locator: 'p1', excerpt: 'ok' }]
+      );
+      assert.equal(verified.length, 1);
+      assert.equal(verified[0].source_name, 'known.pdf');
+    } finally {
+      await requestJson(
+        baseUrl,
+        'PATCH',
+        `/api/workspaces/${targetWorkspaceId}/documents/${targetDocId}/active`,
+        { is_active: targetDocOriginalIsActive },
+        authHeaders
       ).catch(() => {});
     }
   });

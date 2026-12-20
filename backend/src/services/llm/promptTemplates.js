@@ -27,48 +27,6 @@ Core rules:
 5. Cite user-facing policy document names cleanly without leaking internal system IDs.
 6. Return strictly valid JSON matching the requested output schema.`;
 
-/**
- * Strictly 2 ultra-short, domain-agnostic examples used ONLY inside Intent Router & Query Expansion.
- */
-const ROUTER_FEW_SHOT_EXAMPLES = Object.freeze([
-  {
-    user_query: 'are we short on anything for the new stuff?',
-    prior_turn_hint: 'Turn 1 created 4 rows in requests_table',
-    output: {
-      intent: 'CROSS_SOURCE_READ',
-      confidence: 0.94,
-      primary_table: 'requests_table',
-      target_tables: ['requests_table', 'inventory_table'],
-      expanded_queries: [
-        'minimum safety reserve buffer stock policy',
-        'pending requests compared against available inventory quantity',
-      ],
-      doc_types: null,
-      requires_multi_table: true,
-      requests_email: false,
-      target_audience_scope: 'none',
-    },
-  },
-  {
-    user_query: 'allocate what we safely can under the reserve buffer and email every buyer their status',
-    prior_turn_hint: 'Cross-checked open requests vs inventory reserve limit',
-    output: {
-      intent: 'AGENTIC_OPERATION',
-      confidence: 0.96,
-      primary_table: 'requests_table',
-      target_tables: ['requests_table', 'inventory_table'],
-      expanded_queries: [
-        'minimum reserve buffer allocation rule',
-        'fulfilled and backordered status buyer email notification policy',
-      ],
-      doc_types: ['policy', 'sop'],
-      requires_multi_table: true,
-      requests_email: true,
-      target_audience_scope: 'primary_customers_only',
-    },
-  },
-]);
-
 function formatSerializedTables(tables = [], targetTableNames = []) {
   const tableList = Array.isArray(tables) ? tables : [];
   const targetSet = new Set(
@@ -385,7 +343,6 @@ function buildCacheOrderedPrompt({
 module.exports = {
   OPS_ANALYST_SYSTEM_PROMPT,
   CUSTOMER_CARE_SYSTEM_PROMPT,
-  ROUTER_FEW_SHOT_EXAMPLES,
   buildCacheOrderedPrompt,
   formatSerializedTables,
   formatMemoryItems,

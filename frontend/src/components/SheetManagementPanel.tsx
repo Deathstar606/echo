@@ -111,36 +111,6 @@ import CitationInspectorModal from "./CitationInspectorModal";
 import WorkspaceRulesDrawer from "./WorkspaceRulesDrawer";
 import { useB2BOperationsWorkflow } from "../hooks/useB2BOperationsWorkflow";
 
-const MUTED_DOCS_STORAGE_PREFIX = "echo_muted_docs_";
-
-function readMutedDocsFromStorage(workspaceId: string): WorkspaceDocument[] {
-  if (!workspaceId || typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(`${MUTED_DOCS_STORAGE_PREFIX}${workspaceId}`);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((d) => d && typeof d.doc_id === "string" && d.doc_id.trim())
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeMutedDocsToStorage(workspaceId: string, docs: WorkspaceDocument[]): void {
-  if (!workspaceId || typeof window === "undefined") return;
-  try {
-    const key = `${MUTED_DOCS_STORAGE_PREFIX}${workspaceId}`;
-    if (docs.length === 0) {
-      window.localStorage.removeItem(key);
-    } else {
-      window.localStorage.setItem(key, JSON.stringify(docs));
-    }
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
 interface SamplePrompt {
   type: "query" | "mutation";
   label: string;
@@ -596,9 +566,6 @@ export default function SheetManagementPanel(): React.ReactElement {
 
   // Cross-Document RAG & Socratic Operations state
   const [documents, setDocuments] = useState<WorkspaceDocument[]>([]);
-  const [mutedDocsCache, setMutedDocsCache] = useState<WorkspaceDocument[]>(() =>
-    readMutedDocsFromStorage(activeBusinessId)
-  );
   const [workspaceRules, setWorkspaceRules] = useState<WorkspaceRule[]>([]);
   const [isLoadingRules, setIsLoadingRules] = useState<boolean>(false);
   const [isRulesDrawerOpen, setIsRulesDrawerOpen] = useState<boolean>(false);
@@ -630,7 +597,6 @@ export default function SheetManagementPanel(): React.ReactElement {
     setSelectedChunkId(null);
     setIsRulesDrawerOpen(false);
     setTogglingDocId(null);
-    setMutedDocsCache(readMutedDocsFromStorage(activeBusinessId));
   }, [activeBusinessId]);
 
   const loadWorkspaceRules = useCallback(
@@ -682,25 +648,16 @@ export default function SheetManagementPanel(): React.ReactElement {
     [workspaceRules],
   );
 
-  // Merge active docs from API with persisted muted docs so muted items remain visible for 1-click re-enable
-  const enrichedDocuments = useMemo<WorkspaceDocument[]>(() => {
-    const activeIds = new Set(documents.map((d) => d.doc_id).filter(Boolean));
-    const merged: WorkspaceDocument[] = documents.map((d) => ({
-      ...d,
-      is_active: d.is_active !== false,
-      is_rule: Boolean(d.is_rule || (d.doc_id && ruleDocIds.has(d.doc_id))),
-    }));
-    for (const muted of mutedDocsCache) {
-      if (muted.doc_id && !activeIds.has(muted.doc_id)) {
-        merged.push({
-          ...muted,
-          is_active: false,
-          is_rule: Boolean(muted.is_rule || ruleDocIds.has(muted.doc_id)),
-        });
-      }
-    }
-    return merged;
-  }, [documents, mutedDocsCache, ruleDocIds]);
+  // Normalize active/rule flags directly from backend GET /api/workspace/documents?includeInactive=true
+  const enrichedDocuments = useMemo<WorkspaceDocument[]>(
+    () =>
+      documents.map((d) => ({
+        ...d,
+        is_active: d.is_active !== false,
+        is_rule: Boolean(d.is_rule || (d.doc_id && ruleDocIds.has(d.doc_id))),
+      })),
+    [documents, ruleDocIds],
+  );
   const [flashHighlightedLocator, setFlashHighlightedLocator] = useState<
     string | null
   >(null);
@@ -769,7 +726,7 @@ export default function SheetManagementPanel(): React.ReactElement {
         const res = await runDeduplicatedWorkspaceRequest(
           "documents",
           cleanBizId,
-          () => fetchWorkspaceDocuments(cleanBizId),
+          () => fetchWorkspaceDocuments(cleanBizId, { includeInactive: true }),
           { force: options.forceRefresh, userId },
         );
         if (Array.isArray(res?.documents)) {
@@ -1410,11 +1367,6 @@ export default function SheetManagementPanel(): React.ReactElement {
     setClientAppendError(null);
     const res = await deleteWorkspaceDocument(doc.doc_id, activeBusinessId);
     removeCachedDocument(activeBusinessId, doc.doc_id || doc.filename);
-    setMutedDocsCache((prev) => {
-      const next = prev.filter((item) => item.doc_id !== doc.doc_id);
-      writeMutedDocsToStorage(activeBusinessId, next);
-      return next;
-    });
     await loadDocuments(activeBusinessId, { forceRefresh: true });
     await loadWorkspaceRules(activeBusinessId);
     if (activeCitation && activeCitation.source_id === doc.doc_id) {
@@ -1446,22 +1398,12 @@ export default function SheetManagementPanel(): React.ReactElement {
     setClientAppendError(null);
     try {
       await setWorkspaceDocumentActiveApi(activeBusinessId, doc.doc_id, nextActive);
-      if (nextActive) {
-        setMutedDocsCache((prev) => {
-          const next = prev.filter((item) => item.doc_id !== doc.doc_id);
-          writeMutedDocsToStorage(activeBusinessId, next);
-          return next;
-        });
-        await loadDocuments(activeBusinessId, { forceRefresh: true });
-      } else {
-        setMutedDocsCache((prev) => {
-          const filtered = prev.filter((item) => item.doc_id !== doc.doc_id);
-          const next = [...filtered, { ...doc, is_active: false }];
-          writeMutedDocsToStorage(activeBusinessId, next);
-          return next;
-        });
-        setDocuments((prev) => prev.filter((item) => item.doc_id !== doc.doc_id));
-      }
+      setDocuments((prev) =>
+        prev.map((item) =>
+          item.doc_id === doc.doc_id ? { ...item, is_active: nextActive } : item,
+        ),
+      );
+      await loadDocuments(activeBusinessId, { forceRefresh: true });
       if (ruleDocIds.has(doc.doc_id)) {
         await loadWorkspaceRules(activeBusinessId);
       }

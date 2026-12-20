@@ -7,8 +7,10 @@ const app = require('../src/app');
 const { setPool } = require('../db');
 const {
   setSheetGeminiGenerator,
-  setWorkspaceGeminiGenerator,
 } = require('../src/services/geminiService');
+const {
+  setAdapterOverrides,
+} = require('../src/services/llm/llmGatewayService');
 const {
   discoverTableSchema,
   getSchema,
@@ -2395,53 +2397,60 @@ describe('Universal Business Inventory Editor — Dynamic Discovery & Multi-Sche
     );
   });
 
-  it('44. Routes ordinary table queries and mutations back to their existing Gemini-backed sheet workflows', async () => {
-    const routingPrompts = [];
-    setWorkspaceGeminiGenerator(async (promptText) => {
-      routingPrompts.push(promptText);
-      if (promptText.toLowerCase().includes('decrease discount')) {
-        return { intent: 'sheet_mutation', entity: 'products' };
-      }
-      return { intent: 'sheet_query', entity: 'products' };
+  it('44. Routes /api/workspace/execute cleanly through the unified engine via llmGatewayService overrides', async () => {
+    const gatewayCalls = [];
+    setAdapterOverrides({
+      callOpenAICompatible: async ({ systemPrompt = '', userPrompt = '' }) => {
+        const isIntentGate = String(systemPrompt).toLowerCase().includes('intent classifier');
+        gatewayCalls.push(isIntentGate ? 'intent_gate' : 'engine_step');
+        const payload = isIntentGate
+          ? {
+              mode: 'READ_ONLY',
+              expanded_queries: ['luxury shirts'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            }
+          : {
+              thought: 'Answering directly through unified engine.',
+              action: 'final_answer',
+              final_answer: {
+                answer: `Unified engine handled: ${String(userPrompt || '').slice(0, 60)}`,
+                citations: [],
+              },
+            };
+        return {
+          text: JSON.stringify(payload),
+          provider: 'mock-openai',
+          model: 'mock-model',
+          usage: { inputTokens: 120, outputTokens: 40, cachedTokens: 0 },
+          durationMs: 1,
+        };
+      },
+      callGeminiFallback: async () => {
+        throw new Error('Unexpected Gemini fallback in Test 44');
+      },
     });
 
     try {
-      const queryResponse = await fetch(
+      const response = await fetch(
         `${baseUrl}/api/workspace/execute?business_id=${businessId}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             business_id: businessId,
-            entity: 'products',
+            entity: 'user',
+            table_name: 'products',
             prompt: 'Show luxury shirts.',
           }),
         }
       );
-      const queryResult = await queryResponse.json();
-      assert.equal(queryResult.status, 'SHEET_QUERY');
-      assert.equal(queryResult.entity, 'products');
-
-      const mutationResponse = await fetch(
-        `${baseUrl}/api/workspace/execute?business_id=${businessId}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            business_id: businessId,
-            entity: 'products',
-            prompt: 'Decrease discount by 10% for all luxury shirts.',
-            history: [{ role: 'user', content: 'I am working with the apparel sheet.' }],
-          }),
-        }
-      );
-      const mutationResult = await mutationResponse.json();
-      assert.equal(mutationResult.status, 'SHEET_MUTATION');
-      assert.equal(mutationResult.entity, 'products');
-      assert.equal(routingPrompts.length, 2);
-      assert.match(routingPrompts[1], /apparel sheet/i);
+      const result = await response.json();
+      assert.equal(response.status, 200);
+      assert.equal(result.status, 'CONVERSATIONAL');
+      assert.ok(gatewayCalls.includes('intent_gate'));
     } finally {
-      setWorkspaceGeminiGenerator(null);
+      setAdapterOverrides(null);
     }
   });
 

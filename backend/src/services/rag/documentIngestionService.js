@@ -1111,12 +1111,26 @@ function isStructuredSheetDocument(doc) {
  * @param {string} businessId
  * @returns {Promise<Array<object>>}
  */
+function invalidateDocumentsCacheForBusiness(businessId) {
+  const cleanId = String(businessId || '').trim();
+  if (cleanId) {
+    DOCUMENTS_BY_BUSINESS.delete(cleanId);
+  }
+}
+
 async function listDocumentsForBusiness(businessId, options = {}) {
   const includeInactive = Boolean(options.includeInactive);
+  const normalizeDocFlags = (doc) => ({
+    ...doc,
+    is_active: doc.is_active !== false,
+    is_rule: Boolean(doc.is_rule),
+  });
   const filterVisible = (docs) =>
-    docs.filter(
-      (doc) => !isStructuredSheetDocument(doc) && (includeInactive || doc.is_active !== false)
-    );
+    docs
+      .filter(
+        (doc) => !isStructuredSheetDocument(doc) && (includeInactive || doc.is_active !== false)
+      )
+      .map(normalizeDocFlags);
 
   const memDocs = DOCUMENTS_BY_BUSINESS.get(businessId) || [];
   if (memDocs.length > 0) {
@@ -1150,28 +1164,36 @@ async function listDocumentsForBusiness(businessId, options = {}) {
     ).catch(() => {});
 
     const vecType = await getChunkVectorColumnType();
-    const extraCols = vecType ? ', is_active, doc_type' : '';
-    const selectPromise = query(
-      `SELECT doc_id, doc_id AS id, workspace_id, workspace_id AS business_id, user_id, filename, mime_type, page_count, chunk_count, full_text${extraCols}, created_at
-       FROM workspace_documents
-       WHERE workspace_id = $1
-         AND LOWER(COALESCE(mime_type, '')) NOT IN (
-           'application/vnd.google-apps.spreadsheet',
-           'text/csv',
-           'application/csv',
-           'application/vnd.ms-excel',
-           'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-         )
-         AND COALESCE(full_text, '') NOT ILIKE 'Google Sheet for table %'
-         AND COALESCE(full_text, '') NOT ILIKE 'CSV sheet for table %'
-         AND LOWER(COALESCE(filename, '')) NOT LIKE '%.csv'
-       ORDER BY created_at ASC;`,
-      [businessId]
-    );
+    const runSelect = (extraCols) =>
+      query(
+        `SELECT doc_id, doc_id AS id, workspace_id, workspace_id AS business_id, user_id, filename, mime_type, page_count, chunk_count, full_text${extraCols}, created_at
+         FROM workspace_documents
+         WHERE workspace_id = $1
+           AND LOWER(COALESCE(mime_type, '')) NOT IN (
+             'application/vnd.google-apps.spreadsheet',
+             'text/csv',
+             'application/csv',
+             'application/vnd.ms-excel',
+             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+           )
+           AND COALESCE(full_text, '') NOT ILIKE 'Google Sheet for table %'
+           AND COALESCE(full_text, '') NOT ILIKE 'CSV sheet for table %'
+           AND LOWER(COALESCE(filename, '')) NOT LIKE '%.csv'
+         ORDER BY created_at ASC;`,
+        [businessId]
+      );
+
+    const selectPromise = vecType
+      ? runSelect(', is_active, doc_type, COALESCE(is_rule, false) AS is_rule').catch(() =>
+          runSelect(', is_active, doc_type')
+        )
+      : runSelect('');
 
     const [, res] = await Promise.all([cleanupPromise, selectPromise]);
     if (res && Array.isArray(res.rows) && res.rows.length > 0) {
-      const filteredRows = res.rows.filter((doc) => !isStructuredSheetDocument(doc));
+      const filteredRows = res.rows
+        .filter((doc) => !isStructuredSheetDocument(doc))
+        .map(normalizeDocFlags);
       DOCUMENTS_BY_BUSINESS.set(businessId, filteredRows);
       return filterVisible(filteredRows);
     }
@@ -1736,6 +1758,7 @@ module.exports = {
   ingestDocumentFromPath,
   isStructuredSheetDocument,
   listDocumentsForBusiness,
+  invalidateDocumentsCacheForBusiness,
   getChunksForBusiness,
   getInMemoryChunksForBusiness,
   prewarmWorkspaceDocumentCaches,

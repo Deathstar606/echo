@@ -16,6 +16,9 @@ const {
   hasExplicitScopeReset,
   resolveIdentifierFilterForIds,
 } = require('../../utils/conversationHistory');
+const {
+  detectConversationalIntent,
+} = require('../rag/contextRetrievalService');
 const AppError = require('../../utils/AppError');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -583,10 +586,227 @@ async function executeSpreadsheetQuery({
   };
 }
 
+const MUTATION_OR_ACTION_REGEX =
+  /\b(?:update|set|change|modify|edit|alter|swap|replace|refund|reconcile|enforce|process|elevate|upgrade|downgrade|promote|freeze|cut|reduce|increase|decrease|adjust|add|insert|create|delete|remove|drop|allocate|deploy|assign|audit|review|email|e-mail|notify|message|alert|send|draft|dispatch|apply|mark|cancel|trigger|execute|clear|import|upload)\b/i;
+const DIRECT_MUTATION_LEAD_REGEX =
+  /^(?:please\s+)?(?:update|set|change|modify|edit|alter|swap|replace|increase|decrease|reduce|cut|adjust|add|subtract|multiply|mark|delete|remove|create|allocate|assign|deploy|issue|grant|deduct)\b/i;
+const FOLLOW_UP_MODIFICATION_LEAD_REGEX =
+  /^(?:actually|instead|no,?\s+|make\s+(?:it|that)|do\s+the\s+same|same\s+for)\b/i;
+const GREETING_OR_ACK_REGEX =
+  /^(?:hi|hello|hey|thanks|thank\s+you|bye|goodbye|yes|no|ok|okay|confirm|cancel)[.!\s]*$/i;
+const EXTERNAL_ACTION_REGEX =
+  /\b(?:email|e-mail|notify|send|alert|draft|dispatch)\b/i;
+const MULTI_SOURCE_MUTATION_REGEX =
+  /\b(?:based\s+on|cross[- ]?reference|cross[- ]?check|reconcile|compare\s+(?:with|against)|against\s+(?:the\s+)?(?:orders?|products?|inventory|backorders?|table|sheet|csv|dataset))\b/i;
+const B2B_OR_DOC_REGEX =
+  /\b(?:policy|policies|SOP|manifest|memo|brief|recall|protocol|guideline|compliance|underwriting|SLA|voucher|claim|waiver|surveyor|quarter|Q[1-4]|section\s+\d+|clause|rules?|according\s+to|cross[- ]?check|cross[- ]?reference|combine|combined|evaluate|compute|calculate|bypass|decompression|turnaround|shortage|deficit|core[- ]?size|margin\s+lock|quarantine|FIN-POL|DIR-COM|PRM-|QA_Batch|VLR-|CLM-|Allocation\s+Priority|Credit\s+Control|Hospital\s+Bed|Clinical_Staffing|Regional_Treasury|Vendor_Defect)\b|\.(?:pdf|docx?|txt|md)\b/i;
+const SCOPED_POLICY_PREP_REGEX =
+  /\b(?:per|under)\s+(?:the\s+)?(?:[A-Z][A-Za-z0-9_-]*|policy|policies|sop|protocol|brief|sla|manifest|memo|recall|section|clause|rule|guideline)\b/;
+const READ_LEAD_REGEX =
+  /^(?:show|list|find|get|search|lookup|look\s+up|fetch|filter|display|give\s+me|what|which|who|where|how\s+many|sort|top\s+\d+)\b/i;
+const NON_TABLE_WHY_HOW_REGEX =
+  /^(?:why|how\s+(?:do|does|did|should|can|could|would|to))\b/i;
+
+function tokenizePromptWords(prompt) {
+  return String(prompt || '')
+    .toLowerCase()
+    .split(/[^a-z0-9_.%-]+/)
+    .filter((t) => t.length >= 2);
+}
+
+function isBasicTableQueryCandidate(prompt, history = []) {
+  const text = String(prompt || '').trim();
+  if (!text) return false;
+
+  const conv = detectConversationalIntent(text);
+  if (conv?.isConversational && (!Array.isArray(history) || history.length === 0)) {
+    return false;
+  }
+
+  if (
+    Array.isArray(history) &&
+    history.some((turn) => /CLARIFICATION|option_|option\s+\d/i.test(String(turn?.content || ''))) &&
+    /^(?:yes|no|option|do|apply|proceed|confirm|choose|select|the\s+(?:first|second|third))/i.test(text)
+  ) {
+    return false;
+  }
+
+  if (NON_TABLE_WHY_HOW_REGEX.test(text)) return false;
+  if (MUTATION_OR_ACTION_REGEX.test(text)) return false;
+  if (B2B_OR_DOC_REGEX.test(text) || SCOPED_POLICY_PREP_REGEX.test(text)) return false;
+
+  if (!READ_LEAD_REGEX.test(text)) {
+    if (GREETING_OR_ACK_REGEX.test(text) || hasExplicitScopeReset(text)) {
+      return false;
+    }
+    const normalizedHistory = normalizeConversationHistory(history);
+    const activeCtx = getLatestActiveContext(normalizedHistory);
+    if (
+      activeCtx.pendingClarification?.isEmailClarification ||
+      activeCtx.pendingClarification?.baseIntent === 'EMAIL_CLARIFICATION'
+    ) {
+      return false;
+    }
+    if (activeCtx.pendingClarification?.baseIntent === 'SHEET_QUERY') {
+      return true;
+    }
+    if (activeCtx.activeTargetTable && hasFollowUpReference(text)) {
+      return true;
+    }
+    return false;
+  }
+
+  return true;
+}
+
+function isBasicTableMutationCandidate(prompt, history = []) {
+  const text = String(prompt || '').trim();
+  if (!text) return false;
+  if (GREETING_OR_ACK_REGEX.test(text)) return false;
+  if (
+    B2B_OR_DOC_REGEX.test(text) ||
+    SCOPED_POLICY_PREP_REGEX.test(text) ||
+    EXTERNAL_ACTION_REGEX.test(text) ||
+    MULTI_SOURCE_MUTATION_REGEX.test(text)
+  ) {
+    return false;
+  }
+
+  if (DIRECT_MUTATION_LEAD_REGEX.test(text)) {
+    if (hasFollowUpReference(text) && Array.isArray(history) && history.length > 0) {
+      const normalizedHistory = normalizeConversationHistory(history);
+      const activeCtx = getLatestActiveContext(normalizedHistory);
+      const lastIntent = String(activeCtx.lastTurn?.resolved_intent || '').toUpperCase();
+      if (
+        activeCtx.matchedRowIds.length === 0 &&
+        !activeCtx.pendingClarification &&
+        !lastIntent.includes('SHEET_MUTATION')
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (READ_LEAD_REGEX.test(text) || NON_TABLE_WHY_HOW_REGEX.test(text)) {
+    return false;
+  }
+
+  const normalizedHistory = normalizeConversationHistory(history);
+  if (normalizedHistory.length === 0) return false;
+
+  const activeCtx = getLatestActiveContext(normalizedHistory);
+  if (
+    activeCtx.pendingClarification?.isEmailClarification ||
+    activeCtx.pendingClarification?.baseIntent === 'EMAIL_CLARIFICATION'
+  ) {
+    return false;
+  }
+  if (activeCtx.pendingClarification?.baseIntent === 'SHEET_MUTATION') {
+    return !hasExplicitScopeReset(text);
+  }
+
+  const lastIntent = String(activeCtx.lastTurn?.resolved_intent || '').toUpperCase();
+  if (lastIntent.includes('SHEET_MUTATION') && !hasExplicitScopeReset(text)) {
+    if (
+      FOLLOW_UP_MODIFICATION_LEAD_REGEX.test(text) ||
+      tokenizePromptWords(text).length <= 6
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function buildHighlightedRows(tableName, rows) {
+  const { resolveRowIdentifier } = require('../rag/crossRagService');
+  return rows.slice(0, 100).map((row, idx) => ({
+    table_name: tableName,
+    row_identifier: resolveRowIdentifier(row, idx + 1),
+    row_data: row,
+  }));
+}
+
+function buildDeterministicQuerySummary({
+  tableName,
+  interpreted = {},
+  rows = [],
+}) {
+  const { resolveRowIdentifierInfo } = require('../rag/crossRagService');
+  const count = Array.isArray(rows) ? rows.length : 0;
+  const displayTable = tableName || 'table';
+
+  if (count === 0) {
+    const filters = Array.isArray(interpreted?.filters) ? interpreted.filters : [];
+    if (filters.length > 0) {
+      const criteria = filters
+        .map((f) => `${f.column || f.field || 'field'} ${f.operator || '='} "${f.value}"`)
+        .join(', ');
+      return `Found 0 matching record(s) in ${displayTable} for criteria: ${criteria}.`;
+    }
+    return `Found 0 matching record(s) in ${displayTable} matching the specified query.`;
+  }
+
+  const descriptors = rows.slice(0, 5).map((row, idx) => {
+    const idInfo = resolveRowIdentifierInfo(row, idx + 1);
+    const id = idInfo.identifier;
+    let descriptor = '';
+    const nameCols = [
+      'customer_name',
+      'name',
+      'product_name',
+      'item_name',
+      'title',
+      'company_name',
+      'full_name',
+    ];
+    for (const col of nameCols) {
+      if (
+        row[col] &&
+        typeof row[col] === 'string' &&
+        row[col].trim() &&
+        row[col].trim() !== id
+      ) {
+        descriptor = row[col].trim();
+        break;
+      }
+    }
+    if (!descriptor) {
+      for (const [k, v] of Object.entries(row)) {
+        const lower = k.toLowerCase();
+        if (
+          k !== idInfo.column &&
+          /(?:name|title)$/i.test(lower) &&
+          v &&
+          typeof v === 'string' &&
+          v.trim() &&
+          v.trim() !== id
+        ) {
+          descriptor = v.trim();
+          break;
+        }
+      }
+    }
+    return descriptor ? `${id} (${descriptor})` : id;
+  });
+
+  const moreSuffix = count > 5 ? `, and ${count - 5} more` : '';
+  return `Found ${count} matching record(s) in ${displayTable}: ${descriptors.join(', ')}${moreSuffix}.`;
+}
+
+async function summarizeQueryRowsWithAi(params) {
+  return buildDeterministicQuerySummary(params);
+}
+
 module.exports = {
   computeTotalStockFromSizeJson,
   normalizeProductRow,
   buildParameterizedSelectQuery,
   getAllRows,
   executeSpreadsheetQuery,
+  buildHighlightedRows,
+  summarizeQueryRowsWithAi,
+  isBasicTableQueryCandidate,
+  isBasicTableMutationCandidate,
 };

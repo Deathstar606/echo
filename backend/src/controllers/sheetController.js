@@ -15,6 +15,10 @@ const {
   getAllRows,
   normalizeProductRow,
   executeSpreadsheetQuery,
+  summarizeQueryRowsWithAi,
+  buildHighlightedRows,
+  isBasicTableQueryCandidate,
+  isBasicTableMutationCandidate,
 } = require('../services/sheets/sheetQueryService');
 const { discoverWorkspaceSources } = require('../services/rag/queryRouterService');
 const { prewarmWorkspaceDocumentCaches } = require('../services/rag/documentIngestionService');
@@ -36,12 +40,6 @@ const {
 const {
   listWorkspaceTableMetadataCached,
 } = require('../services/sheets/workspaceTableMetadataService');
-const {
-  summarizeQueryRowsWithAi,
-  buildHighlightedRows,
-  isBasicTableQueryCandidate,
-  isBasicTableMutationCandidate,
-} = require('../services/sheets/fastTableQueryService');
 const {
   hasCustomSheetGeminiGenerator,
 } = require('../services/llm/geminiService');

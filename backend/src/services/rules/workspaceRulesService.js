@@ -2,6 +2,7 @@ const { query } = require('../../../db');
 const AppError = require('../../utils/AppError');
 const { estimateTokens } = require('../llm/tokenBudgetService');
 const { hybridSearchDocumentChunks } = require('../rag/crossRagService');
+const { invalidateDocumentsCacheForBusiness } = require('../rag/documentIngestionService');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -147,6 +148,7 @@ async function syncDocumentIsRuleFlag(workspaceId, docId) {
      WHERE workspace_id = $1 AND doc_id = $2;`,
     [workspaceId, docId, hasRuleRef]
   );
+  invalidateDocumentsCacheForBusiness(workspaceId);
 }
 
 /**

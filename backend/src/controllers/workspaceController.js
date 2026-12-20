@@ -21,15 +21,7 @@ const {
   parseAndValidateSheetCsv,
   importSheetRecordsToDatabase,
 } = require('../services/sheets/sheetCsvImportService');
-const {
-  executeWorkspaceOperation: legacyExecuteWorkspaceOperation,
-  resolveSocraticWorkflow: legacyResolveSocraticWorkflow,
-  confirmWorkspaceOperation: legacyConfirmWorkspaceOperation,
-} = require('../services/operations/socraticOperationsService');
 const engine = require('../services/engine');
-const {
-  hasCustomWorkspaceGeminiGenerator,
-} = require('../services/llm/geminiService');
 const {
   generateWorkspaceCustomerReply,
 } = require('../services/operations/workspaceReplyService');
@@ -290,7 +282,13 @@ async function uploadDocuments(req, res, next) {
 async function getDocuments(req, res, next) {
   try {
     const businessId = await requireBusinessId(req);
-    const documents = await listDocumentsForBusiness(businessId);
+    const rawIncludeInactive = String(
+      req.query?.includeInactive ?? req.query?.include_inactive ?? ''
+    )
+      .trim()
+      .toLowerCase();
+    const includeInactive = rawIncludeInactive === 'true' || rawIncludeInactive === '1';
+    const documents = await listDocumentsForBusiness(businessId, { includeInactive });
     prewarmWorkspaceDocumentCaches(businessId);
     return res.status(200).json({
       status: 'success',
@@ -300,6 +298,8 @@ async function getDocuments(req, res, next) {
         mime_type: document.mime_type,
         page_count: document.page_count,
         chunk_count: document.chunk_count,
+        is_active: document.is_active !== false,
+        is_rule: Boolean(document.is_rule),
         created_at: document.created_at,
       })),
     });
@@ -379,22 +379,14 @@ async function executeOperation(req, res, next) {
     const selectedSources =
       req.body?.selected_sources ?? req.body?.selectedSources ?? undefined;
 
-    const result = hasCustomWorkspaceGeminiGenerator()
-      ? await legacyExecuteWorkspaceOperation({
-          businessId,
-          prompt,
-          entity: tableEntity,
-          history: normalizedHistory,
-          sessionId,
-        })
-      : await engine.executeWorkspaceOperation({
-          businessId,
-          prompt,
-          entity: tableEntity,
-          history: normalizedHistory,
-          sessionId,
-          selectedSources,
-        });
+    const result = await engine.executeWorkspaceOperation({
+      businessId,
+      prompt,
+      entity: tableEntity,
+      history: normalizedHistory,
+      sessionId,
+      selectedSources,
+    });
 
     return res.status(200).json(result);
   } catch (err) {
@@ -418,17 +410,11 @@ async function resolveSocratic(req, res, next) {
       req.body?.optionId ??
       null;
 
-    const result = hasCustomWorkspaceGeminiGenerator()
-      ? await legacyResolveSocraticWorkflow({
-          workflowId,
-          selectedOptions,
-          businessId,
-        })
-      : await engine.resolveSocraticWorkflow({
-          workflowId,
-          selectedOptions,
-          businessId,
-        });
+    const result = await engine.resolveSocraticWorkflow({
+      workflowId,
+      selectedOptions,
+      businessId,
+    });
 
     return res.status(200).json(result);
   } catch (err) {
@@ -462,29 +448,17 @@ async function confirmOperation(req, res, next) {
     );
 
     const sessionId = resolveSessionIdFromReq(req, businessId, 'user');
-    const result = hasCustomWorkspaceGeminiGenerator()
-      ? await legacyConfirmWorkspaceOperation({
-          workflowId,
-          businessId,
-          confirm,
-          dryRun,
-          editedEmails,
-          action,
-          editedMutations,
-          allowPartialNullable,
-          sessionId,
-        })
-      : await engine.confirmWorkspaceOperation({
-          workflowId,
-          businessId,
-          confirm,
-          dryRun,
-          editedEmails,
-          action,
-          editedMutations,
-          allowPartialNullable,
-          sessionId,
-        });
+    const result = await engine.confirmWorkspaceOperation({
+      workflowId,
+      businessId,
+      confirm,
+      dryRun,
+      editedEmails,
+      action,
+      editedMutations,
+      allowPartialNullable,
+      sessionId,
+    });
 
     return res.status(200).json(result);
   } catch (err) {
