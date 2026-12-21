@@ -292,9 +292,20 @@ function formatWorkingSetForPrompt(workingSet, maxTokens = 400) {
   if (tableNames.length === 0 && !hasCommits) return '';
 
   const lines = ['PINNED MULTI-TABLE WORKING SET:'];
+  // Place Recent Committed Mutations FIRST so token trimming NEVER drops committed-state truth!
+  if (Array.isArray(ws.recent_committed_mutations) && ws.recent_committed_mutations.length > 0) {
+    const commitStr = ws.recent_committed_mutations
+      .slice(-5)
+      .map((c) => {
+        const ids = Array.isArray(c.row_ids) ? c.row_ids.slice(0, 12).join(', ') : '';
+        return `${c.table_name}(${c.operation}: [${ids}]${c.summary ? ` ${c.summary}` : ''})`;
+      })
+      .join('; ');
+    lines.push(`- RECENT COMMITTED MUTATIONS (ground truth from prior turns): ${commitStr}`);
+  }
   for (const tbl of tableNames) {
     const data = ws.tables[tbl];
-    const activeIds = data.active_rows.map((r) => r.id).slice(0, 30);
+    const activeIds = data.active_rows.map((r) => r.id).slice(0, 20);
     const activePreview = data.active_rows
       .slice(0, 8)
       .map((r) => {
@@ -317,20 +328,10 @@ function formatWorkingSetForPrompt(workingSet, maxTokens = 400) {
   }
   if (ws.links.length > 0) {
     const linkStr = ws.links
-      .slice(0, 20)
+      .slice(0, 15)
       .map((l) => `${l.from_table}:${l.from_id}->${l.to_table}:${l.to_id}`)
       .join('; ');
     lines.push(`- Links (${ws.links.length}): ${linkStr}`);
-  }
-  if (Array.isArray(ws.recent_committed_mutations) && ws.recent_committed_mutations.length > 0) {
-    const commitStr = ws.recent_committed_mutations
-      .slice(-5)
-      .map((c) => {
-        const ids = Array.isArray(c.row_ids) ? c.row_ids.slice(0, 8).join(', ') : '';
-        return `${c.table_name}(${c.operation}: [${ids}]${c.summary ? ` ${c.summary}` : ''})`;
-      })
-      .join('; ');
-    lines.push(`- Recent Committed Mutations: ${commitStr}`);
   }
 
   let output = lines.join('\n');

@@ -71,8 +71,8 @@ function buildCloudflareCandidate(model, defaultMaxTokens, defaultTimeoutMs) {
   };
 }
 
-function buildGeminiCandidate(defaultMaxTokens, defaultTimeoutMs) {
-  const model = env.geminiModel || 'gemini-3.5-flash';
+function buildGeminiCandidate(defaultMaxTokens, defaultTimeoutMs, modelOverride = null) {
+  const model = modelOverride || env.geminiModel || 'gemini-3.5-flash';
   if (!env.geminiApiKey || !model) return null;
   return {
     provider: 'gemini',
@@ -83,10 +83,18 @@ function buildGeminiCandidate(defaultMaxTokens, defaultTimeoutMs) {
   };
 }
 
+const DAILY_EXHAUSTED_KEYS = new Set();
+const GROQ_LAST_LARGE_CALL_MS = new Map();
+
+function markDailyExhausted(key, flag) {
+  if (!key) return;
+  if (flag) DAILY_EXHAUSTED_KEYS.add(key);
+  else DAILY_EXHAUSTED_KEYS.delete(key);
+}
+
 /**
- * Dynamically constructs the ordered 2-tier failover waterfall from `.env` config:
- * - fast:      Groq Fast -> Cloudflare Fast -> Gemini
- * - reasoning: Groq Reasoning Primary -> Groq Reasoning Backup -> Cloudflare Reasoning -> Gemini
+ * Dynamically constructs the ordered 2-tier failover waterfall from `.env` config
+ * plus verified live fallback models on existing provider keys (deprecated models excluded).
  *
  * @param {'fast' | 'reasoning'} [tier='fast']
  * @returns {Array<object>}
@@ -97,20 +105,25 @@ function getTierWaterfall(tier = 'fast') {
     normalizedTier === 'reasoning'
       ? [
           buildGroqCandidate(env.groqReasoningModel, 3072, 22000),
-          // Cap backup model output tokens <= 850 to fit Groq's 1000 OTPM free-tier bucket
-          buildGroqCandidate(env.groqReasoningBackupModel, 850, 18000),
+          // Cap backup model output tokens <= 900 to fit Groq's 1000 OTPM free-tier bucket
+          buildGroqCandidate(env.groqReasoningBackupModel, 900, 18000),
           buildCloudflareCandidate(env.cloudflareReasoningModel, 4096, 28000),
-          buildGeminiCandidate(3072, 18000),
+          buildGeminiCandidate(3072, 22000, 'gemini-3-flash-preview'),
+          buildCloudflareCandidate('@cf/meta/llama-3.3-70b-instruct-fp8-fast', 3072, 24000),
+          buildGeminiCandidate(3072, 18000, 'gemini-3.1-flash-lite'),
+          buildGeminiCandidate(3072, 18000, 'gemini-3.5-flash-lite'),
+          buildGeminiCandidate(3072, 16000),
         ]
       : [
           buildGroqCandidate(env.groqFastModel, 1536, 12000),
-          // Promote ultra-fast reasoning backup (separate TPM bucket, capped <= 850 OTPM) and Cloudflare reasoning
-          // ahead of lightweight Cloudflare fast models to avoid empty tool_calls on routing/ReAct.
-          buildGroqCandidate(env.groqReasoningBackupModel, 850, 16000),
+          buildGeminiCandidate(1536, 14000, 'gemini-3.5-flash-lite'),
+          buildGroqCandidate(env.groqReasoningBackupModel, 900, 16000),
+          buildCloudflareCandidate('@cf/meta/llama-3.3-70b-instruct-fp8-fast', 1536, 20000),
+          buildCloudflareCandidate('@cf/openai/gpt-oss-20b', 1536, 20000),
+          buildGeminiCandidate(1536, 16000, 'gemini-3.1-flash-lite'),
           buildCloudflareCandidate(env.cloudflareReasoningModel, 4096, 28000),
-          buildCloudflareCandidate(env.cloudflareFastModel, 1536, 22000),
           buildGroqCandidate(env.groqReasoningModel, 3072, 20000),
-          buildGeminiCandidate(1536, 18000),
+          buildGeminiCandidate(1536, 18000, 'gemini-3-flash-preview'),
         ];
 
   const deduped = [];
@@ -219,6 +232,7 @@ function recordCandidateFailure(key, err) {
   const status = err?.upstreamStatus;
   const code = err?.code;
   if (isDailyQuotaExhaustedError(err)) {
+    markDailyExhausted(key, true);
     const parsedWait = parseRetryAfterFromMessage(err?.message);
     const cooldownMs =
       parsedWait && parsedWait > 0
@@ -309,15 +323,28 @@ async function invokeLLM({
     (c) => modelHealthRegistry.getCooldownUntil(c.key) <= nowMs + 120000
   );
 
+  const estPromptTokens = Math.ceil((String(systemPrompt || '').length + String(userPrompt || '').length) / 3);
   let orderedCandidates;
   let skippedCooldownCount = coolingDown.length;
   if (available.length > 0) {
+    // Lightweight Groq TPM pacing (live calls only): rotate away from a Groq model that just handled
+    // a large (>2500 tok) request <4s ago so we don't slam the same 8K TPM bucket back-to-back.
+    const pacedFresh = [];
+    const pacedRecent = [];
+    for (const c of available) {
+      const lastLargeMs = GROQ_LAST_LARGE_CALL_MS.get(c.key) || 0;
+      if (!adapterOverrides && c.provider === 'groq' && estPromptTokens > 2500 && nowMs - lastLargeMs < 4000) {
+        pacedRecent.push(c);
+      } else {
+        pacedFresh.push(c);
+      }
+    }
     const sortedShortCool = [...shortCooling].sort(
       (a, b) =>
         modelHealthRegistry.getCooldownUntil(a.key) -
         modelHealthRegistry.getCooldownUntil(b.key)
     );
-    orderedCandidates = [...available, ...sortedShortCool];
+    orderedCandidates = [...pacedFresh, ...pacedRecent, ...sortedShortCool];
   } else if (shortCooling.length > 0) {
     orderedCandidates = [...shortCooling].sort(
       (a, b) =>
@@ -389,6 +416,11 @@ async function invokeLLM({
     }
 
     modelHealthRegistry.markSuccess(candidate.key);
+    markDailyExhausted(candidate.key, false);
+    const usageIn = Number(response?.usage?.inputTokens) || estPromptTokens;
+    if (!adapterOverrides && candidate.provider === 'groq' && usageIn > 2500) {
+      GROQ_LAST_LARGE_CALL_MS.set(candidate.key, Date.now());
+    }
     attemptedCandidates.push({ key: candidate.key, status: 'ok' });
 
     const durationMs = Date.now() - callStart;
@@ -745,13 +777,39 @@ async function invokeLLM({
   throw exhaustedErr;
 }
 
+function areAllTierModelsDailyExhausted(tier = 'reasoning') {
+  const wf = getTierWaterfall(tier);
+  if (wf.length === 0) return true;
+  return wf.every((c) => DAILY_EXHAUSTED_KEYS.has(c.key));
+}
+
+function getExtendedGatewayHealthSnapshot() {
+  return {
+    ...getGatewayHealthSnapshot(),
+    __meta: {
+      dailyExhaustedKeys: Array.from(DAILY_EXHAUSTED_KEYS),
+      allDailyQuotaExhausted:
+        areAllTierModelsDailyExhausted('reasoning') &&
+        areAllTierModelsDailyExhausted('fast'),
+    },
+  };
+}
+
+function resetAllGatewayHealth() {
+  DAILY_EXHAUSTED_KEYS.clear();
+  GROQ_LAST_LARGE_CALL_MS.clear();
+  resetGatewayHealth();
+}
+
 module.exports = {
   invokeLLM,
   getTierWaterfall,
-  getGatewayHealthSnapshot,
-  resetGatewayHealth,
+  getGatewayHealthSnapshot: getExtendedGatewayHealthSnapshot,
+  resetGatewayHealth: resetAllGatewayHealth,
   getRecentLLMDiagnostics,
   clearRecentLLMDiagnostics,
   setAdapterOverrides,
   parseRetryAfterFromMessage,
+  isDailyQuotaExhaustedError,
+  areAllTierModelsDailyExhausted,
 };

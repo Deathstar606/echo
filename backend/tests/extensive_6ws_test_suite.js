@@ -32,6 +32,7 @@ const {
   getRecentLLMDiagnostics,
   clearRecentLLMDiagnostics,
   getGatewayHealthSnapshot,
+  areAllTierModelsDailyExhausted,
 } = require('../src/services/llm/llmGatewayService');
 const {
   refreshWorkspaceTableMetadata,
@@ -543,7 +544,7 @@ async function runSingleTurn({
 
   const totalLatencyMs = Date.now() - t0;
   const diag = mergeDiagSummaries(diagParts);
-  await sleep(1500);
+  await sleep(2500);
 
   return {
     label,
@@ -1613,18 +1614,26 @@ async function main() {
       console.log(
         `\n>>> SCENARIO ${res.scenario_id} OVERALL: ${res.overall_passed ? 'PASS' : 'FAIL'} | restoredTables=${res.restore?.changedTables?.join(',') || 'none'} | restoreErrors=${res.restore?.restoreErrors?.length || 0}`
       );
-      const quotaHit = (res.turns || []).some(
-        (t) =>
-          t.error?.code === 'LLM_GATEWAY_EXHAUSTED' ||
-          /All configured LLM providers failed/i.test(String(t.error?.message || '')) ||
-          (t.diagnostics?.exhausted_calls || 0) > 0
-      );
-      if (quotaHit) {
+      const allDailyOut =
+        areAllTierModelsDailyExhausted('reasoning') &&
+        areAllTierModelsDailyExhausted('fast');
+      if (allDailyOut) {
         haltedDueToQuotaExhaustion = true;
         console.error(
-          `\n>>> QUOTA_EXHAUSTED_HALT: All LLM providers exhausted during ${scenarioId}. Halting remaining scenarios immediately.`
+          `\n>>> DAILY_QUOTA_EXHAUSTED_HALT: ALL configured models across Groq, Cloudflare, and Gemini hit daily quota exhaustion during ${scenarioId}. Halting remaining scenarios.`
         );
         break;
+      }
+      const hadTransientExhaustion = (res.turns || []).some(
+        (t) =>
+          t.error?.code === 'LLM_GATEWAY_EXHAUSTED' ||
+          /All configured LLM providers failed/i.test(String(t.error?.message || ''))
+      );
+      if (hadTransientExhaustion) {
+        console.warn(
+          `\n>>> TRANSIENT_TPM_COOLDOWN: Non-daily exhaustion in ${scenarioId}; pausing 15s for rolling TPM window and continuing.`
+        );
+        await sleep(15000);
       }
     } catch (err) {
       console.error(`\n>>> SCENARIO CRASHED (${runner.name}):`, err);
@@ -1634,18 +1643,18 @@ async function main() {
         fatal_error: err.message,
         turns: [],
       });
-      if (
-        err?.code === 'LLM_GATEWAY_EXHAUSTED' ||
-        /All configured LLM providers failed/i.test(String(err?.message || ''))
-      ) {
+      const allDailyOut =
+        areAllTierModelsDailyExhausted('reasoning') &&
+        areAllTierModelsDailyExhausted('fast');
+      if (allDailyOut) {
         haltedDueToQuotaExhaustion = true;
         console.error(
-          `\n>>> QUOTA_EXHAUSTED_HALT: All LLM providers exhausted during ${scenarioId}. Halting remaining scenarios immediately.`
+          `\n>>> DAILY_QUOTA_EXHAUSTED_HALT: ALL configured models hit daily quota exhaustion during ${scenarioId}. Halting remaining scenarios.`
         );
         break;
       }
     }
-    await sleep(3000);
+    await sleep(4000);
   }
 
   const postCounts = await getAll17LiveCounts();

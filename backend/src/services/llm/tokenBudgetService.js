@@ -470,20 +470,24 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
     }
   }
 
-  // Stage 3b: Compact verbose workspace_rules bodies in reverse priority order while preserving titles & high-priority rules
+  // Stage 3b: Compact verbose workspace_rules bodies in reverse priority order.
+  // NEVER truncate short text rules (<= 420 chars) so critical governance instructions stay intact!
   if (measured.estimatedTokens > limit) {
     const rulesBlock = workingBlocks.find((b) => b.kind === 'workspace_rules' && !b.protected);
     if (rulesBlock && Array.isArray(rulesBlock.items) && rulesBlock.items.length > 0) {
-      for (const capChars of [650, 400, 240, 140]) {
+      for (const capChars of [1400, 1000, 720, 480]) {
         if (measured.estimatedTokens <= limit) break;
         rulesBlock.items = rulesBlock.items.map((r, idx) => {
           if (!r || typeof r !== 'object') return r;
-          // Preserve priority-0/first rule slightly longer than lower-priority rules
-          const effectiveCap = idx === 0 && capChars >= 240 ? Math.min(850, capChars + 180) : capChars;
+          const rawLen = String(r.resolved_content || '').length;
+          if (r.rule_type === 'text' && rawLen <= 420) {
+            return { ...r, _maxChars: 420 };
+          }
+          const effectiveCap = idx === 0 && capChars >= 480 ? Math.min(1800, capChars + 300) : capChars;
           return { ...r, _maxChars: effectiveCap };
         });
         trimmed = true;
-        trimLog.push(`Compacted workspace_rules bodies to <=${capChars} chars`);
+        trimLog.push(`Compacted verbose workspace_rules bodies to <=${capChars} chars`);
         measured = measureBlocks(workingBlocks);
       }
     } else if (rulesBlock && typeof rulesBlock.content === 'string' && rulesBlock.content.length > 500) {

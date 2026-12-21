@@ -31,6 +31,126 @@ const {
   dedupeObservedRows,
   validateStageActionPlanArgs,
 } = require('./engineHelpers');
+const { query: pgQuery } = require('../../../db');
+const { quoteIdentifier } = require('../sheets/sheetSchemaService');
+
+const JOIN_HINTS_CACHE = new Map();
+
+function compactRuleText(rawText, maxLen = 2000) {
+  const cleaned = String(rawText || '')
+    .replace(/\r/g, '')
+    // Drop markdown doc header boilerplate so real policy clauses stay within budget
+    .replace(/^\*\*?(?:Document ID|Effective Date|Owner|Version|Applies to|Status)\b[^\n]*\n?/gim, '')
+    .replace(/^#+\s+[^\n]*\n?/gm, (hdr) => (hdr.length > 60 ? `${hdr.slice(0, 57)}...\n` : hdr))
+    .replace(/\n{2,}/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 3)}...` : cleaned;
+}
+
+/**
+ * Dynamically discovers cross-table join keys via PostgreSQL value overlap across
+ * candidate text/identifier columns when metadata sample_rows alone miss overlaps.
+ * Cached in-memory per (workspaceId, tablesKey). Zero hardcoding.
+ */
+async function discoverLiveJoinHints(businessId, tables = []) {
+  if (!businessId || !Array.isArray(tables) || tables.length < 2) return '';
+  const names = tables.map((t) => t?.table_name).filter(Boolean).sort();
+  const cacheKey = `${businessId}::${names.join(',')}`;
+  if (JOIN_HINTS_CACHE.has(cacheKey)) return JOIN_HINTS_CACHE.get(cacheKey);
+
+  const staticHints = buildCandidateJoinHints(tables);
+  const hintSet = new Set(
+    staticHints
+      ? staticHints.replace(/^CANDIDATE_JOIN_HINTS:\s*/i, '').split(/;\s*/).filter(Boolean)
+      : []
+  );
+
+  // Sample up to 30 distinct non-empty text values per candidate key/name column
+  const candColsByTable = new Map();
+  const valMapByTable = new Map();
+  const SKIP_JOIN_CHECK = new Set([
+    'id', 'business_id', 'workspace_id', 'created_at', 'updated_at',
+    'description', 'notes', 'images', 'product_url', 'image_url',
+    'status', 'email', 'category', 'color', 'region', 'currency',
+  ]);
+
+  try {
+    for (const t of tables) {
+      const tbl = t?.table_name;
+      if (!tbl) continue;
+      const cols = (Array.isArray(t.columns_profile) ? t.columns_profile : [])
+        .filter((c) => {
+          const n = String(c?.column_name || '').toLowerCase();
+          if (!n || SKIP_JOIN_CHECK.has(n)) return false;
+          const dt = String(c?.data_type || '').toLowerCase();
+          if (/(?:int|num|dec|float|double|bool|date|time|json)/.test(dt)) return false;
+          return (
+            c.semantic_role === 'identifier' ||
+            /(?:^name$|^title$|_name$|_id$|_code$|sku)/i.test(n)
+          );
+        })
+        .map((c) => c.column_name)
+        .slice(0, 6);
+      if (cols.length === 0) continue;
+      candColsByTable.set(tbl, cols);
+      const colExprs = cols.map((c) => quoteIdentifier(c)).join(', ');
+      const res = await pgQuery(
+        `SELECT ${colExprs} FROM ${quoteIdentifier(tbl)} WHERE (business_id = $1 OR workspace_id = $1) LIMIT 40;`,
+        [businessId]
+      ).catch(() => null);
+      if (!res || !Array.isArray(res.rows) || res.rows.length === 0) continue;
+      const map = new Map();
+      for (const c of cols) {
+        const s = new Set();
+        for (const r of res.rows) {
+          const v = r?.[c];
+          if (v === null || v === undefined || typeof v === 'object') continue;
+          const norm = String(v).trim().toLowerCase();
+          if (norm.length >= 3 && norm.length <= 80 && !/^\d{1,4}$/.test(norm)) {
+            s.add(norm);
+          }
+        }
+        if (s.size > 0) map.set(c, s);
+      }
+      valMapByTable.set(tbl, map);
+    }
+
+    const tList = Array.from(valMapByTable.keys());
+    for (let i = 0; i < tList.length; i += 1) {
+      for (let j = i + 1; j < tList.length; j += 1) {
+        const tA = tList[i];
+        const tB = tList[j];
+        const mA = valMapByTable.get(tA);
+        const mB = valMapByTable.get(tB);
+        for (const [cA, sA] of mA.entries()) {
+          for (const [cB, sB] of mB.entries()) {
+            let overlap = 0;
+            for (const v of sA) {
+              if (sB.has(v)) {
+                overlap += 1;
+                if (overlap >= 2) break;
+              }
+            }
+            if (overlap >= 1 && hintSet.size < 8) {
+              const pair = `${tA}.${cA} = ${tB}.${cB}`;
+              const reversePair = `${tB}.${cB} = ${tA}.${cA}`;
+              if (![...hintSet].some((h) => h.startsWith(pair) || h.startsWith(reversePair))) {
+                hintSet.add(`${pair} (verified live value overlap)`);
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Graceful fallback to static sample-row hints on mock pools
+  }
+
+  const out = hintSet.size > 0 ? `CANDIDATE_JOIN_HINTS: ${Array.from(hintSet).join('; ')}` : '';
+  if (out) JOIN_HINTS_CACHE.set(cacheKey, out);
+  return out;
+}
 
 const MAX_STEPS = 5;
 
@@ -175,7 +295,7 @@ function buildWorkspaceRulesPayload(gate) {
         rule_type: r.rule_type,
         filename: r.filename || null,
         priority: Number(r.priority) || 100,
-        resolved_content: String(r.resolved_content || '').slice(0, 1000),
+        resolved_content: compactRuleText(r.resolved_content, r.rule_type === 'text' ? 450 : 2000),
       }));
   }
 
@@ -543,11 +663,14 @@ async function runWorkspaceAgent({
   }
   const observedCitations = [];
   const stepObservations = [];
+  const executedSqlSet = new Set();
   let unselectedHint = null;
   let stepsExecuted = 0;
   let dynamicRulesMode = gate.rulesMode;
   const tableSamplesText = buildTableSamplesBlock(gate.allowedTables);
-  const joinHintsLine = buildCandidateJoinHints(gate.allowedTables);
+  const joinHintsLine =
+    (await discoverLiveJoinHints(businessId, gate.allowedTables)) ||
+    buildCandidateJoinHints(gate.allowedTables);
 
   const allowedTableNames = gate.allowedTables.map((t) => t.table_name);
   const workspaceTableNames = gate.allTables.map((t) => t.table_name);
@@ -585,10 +708,10 @@ async function runWorkspaceAgent({
         ? 'DOCUMENT INTAKE PRIORITY: Call fetch_doc_context with fetch_all_chunks=true on the selected manifest document(s) in Step 1, extract every requested record, and stage operation="create" rows via stage_action_plan.'
         : '',
       gate.actionSubtype === 'email_only'
-        ? 'EMAIL-ONLY REQUEST: Draft emails ONLY (mutations MUST be []). Base recipients strictly on verified rows or recent committed mutations. If 0 rows were actually mutated/eligible, reply honestly via final_answer instead of fabricating emails.'
+        ? 'EMAIL-ONLY REQUEST: Draft emails ONLY (mutations MUST be []). If RECENT COMMITTED MUTATIONS is listed in the working set, query PostgreSQL strictly for those exact row_ids and read their real email column — NEVER invent email addresses or include unrelated rows. If 0 rows were mutated/eligible, reply honestly via final_answer.'
         : '',
       gate.actionSubtype === 'mutate_only'
-        ? 'MUTATION-ONLY REQUEST: Stage table mutations ONLY (emails MUST be [] unless an active workspace rule mandates email notifications).'
+        ? 'MUTATION-ONLY REQUEST: Stage table mutations ONLY (emails MUST be [] unless an active workspace rule mandates email notifications). Verify ALL math with SQL and include mutations for EVERY affected table (e.g., both order/request row updates AND inventory/stock/hours/equipment deductions).'
         : '',
       gate.prefersClarification
         ? 'CLARIFICATION DIRECTIVE: Surface policy conflicts/options BEFORE staging writes. Call request_clarification (never reply in plain prose or stage writes prematurely).'
@@ -625,7 +748,7 @@ async function runWorkspaceAgent({
       zodSchema: AgentStepSchema,
       modelTier: 'reasoning',
       stage: `engine_step_${step}`,
-      maxInputTokens: 3650,
+      maxInputTokens: 3850,
     });
 
     const parsed = stepRes.data;
@@ -738,6 +861,17 @@ async function runWorkspaceAgent({
           const args = tc.args || {};
           if (tc.tool_name === 'run_sql_query') {
             try {
+              const normSql = String(args.sql || '').replace(/\s+/g, ' ').trim().toLowerCase();
+              if (normSql && executedSqlSet.has(normSql)) {
+                return {
+                  tool_name: 'run_sql_query',
+                  ok: true,
+                  guard: 'DUPLICATE_SQL_ALREADY_OBSERVED',
+                  message: allowActionTools
+                    ? 'You ALREADY ran this exact SQL and received its rows above. Do NOT re-run it; call stage_action_plan or request_clarification NOW.'
+                    : 'You ALREADY ran this exact SQL and received its rows above. Do NOT re-run it; emit final_answer NOW summarizing the retrieved rows.',
+                };
+              }
               const sqlRes = await executeSafeReadSql({
                 businessId,
                 sql: args.sql,
@@ -773,6 +907,9 @@ async function runWorkspaceAgent({
                 };
               }
 
+              if (normSql && sqlRes.ok && sqlRes.rowCount > 0) {
+                executedSqlSet.add(normSql);
+              }
               for (const tbl of sqlRes.tablesUsed) {
                 observedRowsByTable[tbl] = sqlRes.rows;
               }
@@ -1456,5 +1593,6 @@ module.exports = {
   generateWorkspaceCustomerReply,
   sanitizeCustomerReply,
   buildCandidateJoinHints,
+  discoverLiveJoinHints,
   buildAutoHydratedWorkingSetPatch,
 };

@@ -413,13 +413,63 @@ async function compileActionPreview({
     matchedRowIds.push(rowIdent);
   }
 
-  // Email preview guard
+  // Email preview guard + dynamic anti-hallucinated-recipient verification
   const emailsPreview = [];
   if (explicitlyRequestsEmail || (Array.isArray(emails) && emails.length > 0)) {
+    const knownEmailSet = new Set();
+    const EMAIL_VALUE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const collectEmailsFromRows = (rows = []) => {
+      for (const r of Array.isArray(rows) ? rows : []) {
+        if (!r || typeof r !== 'object') continue;
+        for (const v of Object.values(r)) {
+          if (typeof v === 'string') {
+            const clean = v.trim().toLowerCase();
+            if (EMAIL_VALUE_RE.test(clean)) knownEmailSet.add(clean);
+          }
+        }
+      }
+    };
+    for (const rows of Object.values(observedRowsByTable || {})) {
+      collectEmailsFromRows(rows);
+    }
+    // Check live DB email columns for any recipient not yet observed in this turn
+    const candidateEmails = (Array.isArray(emails) ? emails : [])
+      .map((e) => String(e?.recipient_email || e?.to || '').trim())
+      .filter((addr) => isValidDeliverableEmail(addr));
+    const missingFromObs = candidateEmails.filter((addr) => !knownEmailSet.has(addr.toLowerCase()));
+    if (missingFromObs.length > 0) {
+      for (const meta of allMeta) {
+        const emailCols = [];
+        if (meta.email_column) emailCols.push(meta.email_column);
+        for (const c of Array.isArray(meta.columns_profile) ? meta.columns_profile : []) {
+          if (c?.column_name && (c.semantic_role === 'email' || /email|e_mail/i.test(c.column_name))) {
+            if (!emailCols.includes(c.column_name)) emailCols.push(c.column_name);
+          }
+        }
+        if (emailCols.length === 0) continue;
+        const safeTbl = quoteIdentifier(meta.table_name);
+        const colInfo = await fetchColumnInfo(meta.table_name).catch(() => new Map());
+        if (colInfo.size === 0) continue;
+        const pred = buildTenantPredicateFromCols(new Set(colInfo.keys()));
+        const selectExprs = emailCols.filter((c) => colInfo.has(c)).map(quoteIdentifier);
+        if (selectExprs.length === 0) continue;
+        const liveEmailsRes = await query(
+          `SELECT ${selectExprs.join(', ')} FROM ${safeTbl} WHERE ${pred} LIMIT 200;`,
+          [businessId]
+        ).catch(() => ({ rows: [] }));
+        collectEmailsFromRows(liveEmailsRes.rows || []);
+      }
+    }
+
+    const unverifiedRecipients = [];
     const seenEmailKeys = new Set();
     for (const e of Array.isArray(emails) ? emails : []) {
       const recipient = String(e?.recipient_email || e?.to || '').trim();
       if (!isValidDeliverableEmail(recipient)) continue;
+      if (knownEmailSet.size > 0 && !knownEmailSet.has(recipient.toLowerCase())) {
+        unverifiedRecipients.push(recipient);
+        continue;
+      }
       const dedupeKey = `${recipient.toLowerCase()}::${String(e?.row_identifier || '')}`;
       if (seenEmailKeys.has(dedupeKey)) continue;
       seenEmailKeys.add(dedupeKey);
@@ -434,6 +484,14 @@ async function compileActionPreview({
           outcome_type: e?.outcome_type || undefined,
         },
       });
+    }
+    if (unverifiedRecipients.length > 0 && emailsPreview.length === 0) {
+      const err = new AppError(
+        `Rejected unverified/fabricated email recipient(s): ${unverifiedRecipients.join(', ')}. Never guess email addresses — run_sql_query to read the exact email column from the live workspace table first.`,
+        400
+      );
+      err.code = 'UNVERIFIED_EMAIL_RECIPIENT';
+      throw err;
     }
   }
 
