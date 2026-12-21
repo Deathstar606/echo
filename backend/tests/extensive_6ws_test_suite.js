@@ -246,7 +246,7 @@ async function restoreWorkspace({ workspace, snapshot, sessionIds, workflowIds }
 
   if (cleanWorkflowIds.length > 0) {
     await query(
-      `DELETE FROM socratic_workflows WHERE workflow_id = ANY($1::text[]);`,
+      `DELETE FROM socratic_workflows WHERE workflow_id = ANY($1::uuid[]);`,
       [cleanWorkflowIds]
     ).catch((e) => restoreErrors.push({ cleanup: 'socratic_workflows', error: e.message }));
   }
@@ -1311,7 +1311,7 @@ async function runScenario6A_WS6_APEX() {
   // Dynamically look up Q4_Commercial_Dispatch_Intake_Manifest.md doc_id
   const docRes = await query(
     `SELECT doc_id FROM workspace_documents
-     WHERE business_id = $1 AND filename ILIKE '%Q4_Commercial_Dispatch_Intake_Manifest%' AND is_active = true
+     WHERE workspace_id = $1 AND filename ILIKE '%Q4_Commercial_Dispatch_Intake_Manifest%' AND is_active = true
      LIMIT 1;`,
     [ws.id]
   );
@@ -1579,32 +1579,71 @@ async function main() {
   const preCounts = await getAll17LiveCounts();
   console.log('[Extensive6WS] Pre-suite baseline live row counts:', JSON.stringify(preCounts));
 
-  const runners = [
-    runScenario1_WS1_ECOM,
-    runScenario2_WS2_COM,
-    runScenario3_WS3_WHOL,
-    runScenario4_WS4_MED,
-    runScenario5_WS5_RBS,
-    runScenario6A_WS6_APEX,
-    runScenario6B_WS6_APEX,
-  ];
+  const onlyArg = process.argv.find((a) => a.startsWith('--only='));
+  const onlyIds = onlyArg
+    ? new Set(
+        onlyArg
+          .slice('--only='.length)
+          .split(',')
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean)
+      )
+    : null;
 
+  const runnerEntries = [
+    ['WS1-ECOM', runScenario1_WS1_ECOM],
+    ['WS2-COM', runScenario2_WS2_COM],
+    ['WS3-WHOL', runScenario3_WS3_WHOL],
+    ['WS4-MED', runScenario4_WS4_MED],
+    ['WS5-RBS', runScenario5_WS5_RBS],
+    ['WS6A-APEX', runScenario6A_WS6_APEX],
+    ['WS6B-APEX', runScenario6B_WS6_APEX],
+  ].filter(([id]) => !onlyIds || onlyIds.has(id));
+
+  if (onlyIds) {
+    console.log(`[Extensive6WS] Filtering scenarios to: ${Array.from(onlyIds).join(', ')}`);
+  }
+
+  let haltedDueToQuotaExhaustion = false;
   const scenarioResults = [];
-  for (const runner of runners) {
+  for (const [scenarioId, runner] of runnerEntries) {
     try {
       const res = await runner();
       scenarioResults.push(res);
       console.log(
         `\n>>> SCENARIO ${res.scenario_id} OVERALL: ${res.overall_passed ? 'PASS' : 'FAIL'} | restoredTables=${res.restore?.changedTables?.join(',') || 'none'} | restoreErrors=${res.restore?.restoreErrors?.length || 0}`
       );
+      const quotaHit = (res.turns || []).some(
+        (t) =>
+          t.error?.code === 'LLM_GATEWAY_EXHAUSTED' ||
+          /All configured LLM providers failed/i.test(String(t.error?.message || '')) ||
+          (t.diagnostics?.exhausted_calls || 0) > 0
+      );
+      if (quotaHit) {
+        haltedDueToQuotaExhaustion = true;
+        console.error(
+          `\n>>> QUOTA_EXHAUSTED_HALT: All LLM providers exhausted during ${scenarioId}. Halting remaining scenarios immediately.`
+        );
+        break;
+      }
     } catch (err) {
       console.error(`\n>>> SCENARIO CRASHED (${runner.name}):`, err);
       scenarioResults.push({
-        scenario_id: runner.name,
+        scenario_id: scenarioId,
         overall_passed: false,
         fatal_error: err.message,
         turns: [],
       });
+      if (
+        err?.code === 'LLM_GATEWAY_EXHAUSTED' ||
+        /All configured LLM providers failed/i.test(String(err?.message || ''))
+      ) {
+        haltedDueToQuotaExhaustion = true;
+        console.error(
+          `\n>>> QUOTA_EXHAUSTED_HALT: All LLM providers exhausted during ${scenarioId}. Halting remaining scenarios immediately.`
+        );
+        break;
+      }
     }
     await sleep(3000);
   }
@@ -1648,6 +1687,7 @@ async function main() {
     started_at: startedAt,
     finished_at: new Date().toISOString(),
     summary: {
+      halted_due_to_quota_exhaustion: haltedDueToQuotaExhaustion,
       total_scenarios: scenarioResults.length,
       passed_scenarios: scenarioResults.filter((s) => s.overall_passed).length,
       failed_scenarios: scenarioResults.filter((s) => !s.overall_passed).length,

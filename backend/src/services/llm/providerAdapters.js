@@ -727,6 +727,7 @@ const modelHealthRegistry = new ModelHealthRegistry();
 module.exports = {
   sanitizeModelOutputText,
   extractAssistantText,
+  formatSchemaInstructionForPrompt,
   parseRetryAfterMs,
   callOpenAICompatible,
   callGeminiFallback,

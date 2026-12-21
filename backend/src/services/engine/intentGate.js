@@ -12,6 +12,8 @@ const { formatWorkingSetForPrompt } = require('./workingSetStore');
 
 const IntentGateSchema = z.object({
   mode: z.enum(['READ_ONLY', 'ACTION']),
+  action_subtype: z.enum(['none', 'mutate_only', 'email_only', 'mutate_and_email']).default('none'),
+  requires_document_intake: z.boolean().default(false),
   prefers_clarification: z.boolean().default(false),
   expanded_queries: z.array(z.string().min(1)).min(1).max(3),
   explicitly_requests_email: z.boolean().default(false),
@@ -23,6 +25,12 @@ const GOVERNANCE_ACTION_RE =
   /\b(?:allocate|update|modify|mutate|process|fulfill|deduct|hold|approve|cancel|import|sync|draft\s+email|send\s+email|policy\s+conflict|conflict|option\s*[ab12]|override\s+(?:the\s+)?(?:buffer|rule|policy)|stage\s+changes)\b/i;
 const CLARIFY_DEFERRAL_RE =
   /\b(?:clarify|clarification|request_clarification|ask\s+me|do\s+not\s+stage|don'?t\s+stage|before\s+(?:staging|updating|applying|modifying)|which\s+option|should\s+we\s*\(?[a1]\)?)\b/i;
+const MUTATION_VERB_RE =
+  /\b(?:create|add|insert|import|sync|load|ingest|update|modify|mutate|allocate|deduct|set|mark|assign|reassign|schedule|approve|divert|fulfill|hold|upgrade|increase|decrease|delete|remove|archive|cancel|refund|process|close|bill)\b/i;
+const EMAIL_VERB_RE =
+  /\b(?:email|e-mail|notify|notification|send\s+(?:an?\s+)?(?:email|message|update|confirmation)|draft\s+(?:an?\s+)?email)\b/i;
+const INTAKE_VERB_RE =
+  /\b(?:import|add|insert|intake|load|sync|ingest)\b/i;
 
 async function enrichTableFlags(workspaceId, tables = []) {
   if (!Array.isArray(tables) || tables.length === 0) return [];
@@ -204,6 +212,8 @@ async function runIntentGate({
     'Classify the request strictly as:',
     '- READ_ONLY: answering questions, checking/filtering/joining data, cross-checking documents, or inspecting rules WITHOUT modifying table rows, drafting/sending emails, or resolving policy conflicts before action.',
     '- ACTION: creating, updating, deleting table rows, importing/syncing document rows into a table, drafting/sending emails, OR evaluating policy conflicts/options prior to applying mutations (including requests saying "do not stage changes yet — clarify first").',
+    'Set action_subtype: "none" for READ_ONLY, "email_only" when ONLY drafting/sending emails without table mutations, "mutate_only" when modifying tables without emailing, or "mutate_and_email" when both.',
+    'Set requires_document_intake=true when the user asks to import/add/insert/sync records FROM selected document(s)/manifest(s) into a table.',
     'Set prefers_clarification=true when the user asks to surface conflicts/options or pause for clarification before staging mutations.',
     'Output 1-3 concise expanded_queries translating vague wording into domain/table/policy terms.',
     'Set explicitly_requests_email=true ONLY when the user explicitly asks to draft, notify, message, or send emails.',
@@ -246,10 +256,32 @@ async function runIntentGate({
   const expandedQueries = Array.isArray(data.expanded_queries) && data.expanded_queries.length > 0
     ? data.expanded_queries.slice(0, 3)
     : [cleanPrompt];
-  const explicitlyRequestsEmail = isCustomer ? false : Boolean(data.explicitly_requests_email);
+  const explicitlyRequestsEmail = isCustomer
+    ? false
+    : Boolean(data.explicitly_requests_email) || (mode === 'ACTION' && EMAIL_VERB_RE.test(cleanPrompt));
   const explicitRuleReferences = Array.isArray(data.explicit_rule_references)
     ? data.explicit_rule_references.map((s) => String(s || '').trim()).filter(Boolean)
     : [];
+
+  let actionSubtype = 'none';
+  if (mode === 'ACTION') {
+    const promptHasMutVerb = MUTATION_VERB_RE.test(cleanPrompt);
+    const promptHasEmailVerb = EMAIL_VERB_RE.test(cleanPrompt);
+    if (explicitlyRequestsEmail && !promptHasMutVerb) {
+      actionSubtype = 'email_only';
+    } else if (data.action_subtype && data.action_subtype !== 'none') {
+      actionSubtype = data.action_subtype;
+    } else if (explicitlyRequestsEmail || promptHasEmailVerb) {
+      actionSubtype = promptHasMutVerb ? 'mutate_and_email' : 'email_only';
+    } else {
+      actionSubtype = 'mutate_only';
+    }
+  }
+
+  const requiresDocumentIntake =
+    mode === 'ACTION' &&
+    allowedDocs.length > 0 &&
+    (Boolean(data.requires_document_intake) || INTAKE_VERB_RE.test(cleanPrompt));
 
   // 4. Two-Mode Workspace Rules Injection
   let injectedRules = [];
@@ -272,6 +304,8 @@ async function runIntentGate({
   return {
     shortCircuit: false,
     mode,
+    actionSubtype,
+    requiresDocumentIntake,
     prefersClarification,
     expandedQueries,
     explicitlyRequestsEmail,

@@ -27,6 +27,10 @@ const {
   updateWorkingSet,
   validateMutationsAgainstWorkingSet,
 } = require('./workingSetStore');
+const {
+  extractCanonicalRowIdentifier,
+  unwrapScalarMutationValue,
+} = require('./engineHelpers');
 
 const SYSTEM_COLUMNS = new Set([
   'id',
@@ -38,16 +42,7 @@ const SYSTEM_COLUMNS = new Set([
 ]);
 
 function normalizeRowIdentifierValue(raw, primaryKeyCol = 'id') {
-  if (raw === null || raw === undefined) return '';
-  if (typeof raw === 'object') {
-    const candidate =
-      raw[primaryKeyCol] ??
-      raw.id ??
-      raw.row_identifier ??
-      Object.values(raw).find((v) => v !== null && v !== undefined && String(v).trim() !== '');
-    return candidate !== undefined && candidate !== null ? String(candidate).trim() : '';
-  }
-  return String(raw).trim();
+  return extractCanonicalRowIdentifier(raw, primaryKeyCol);
 }
 
 function serializePreviewValue(val) {
@@ -253,7 +248,8 @@ async function compileActionPreview({
           continue;
         }
         const colDef = schema?.columns?.[col] || { type: 'string' };
-        coerced[col] = coerceValueForColumn(colDef, col, val);
+        const unwrapped = unwrapScalarMutationValue(col, val, isJsonbColumn(colInfoMap.get(col), colDef));
+        coerced[col] = coerceValueForColumn(colDef, col, unwrapped);
       }
 
       const missingFields = [];
@@ -384,8 +380,12 @@ async function compileActionPreview({
           throw new AppError(`Column "${col}" does not exist on table "${tableName}".`, 400);
         }
         const colDef = schema?.columns?.[col] || { type: 'string' };
+        const unwrappedVal =
+          rawVal === null
+            ? null
+            : unwrapScalarMutationValue(col, rawVal, isJsonbColumn(colInfoMap.get(col), colDef));
         const coercedVal =
-          rawVal === null ? null : coerceValueForColumn(colDef, col, rawVal);
+          unwrappedVal === null ? null : coerceValueForColumn(colDef, col, unwrappedVal);
         const currentSer = serializePreviewValue(liveRow[col]);
         const proposedSer = serializePreviewValue(coercedVal);
         afterPreview[col] = proposedSer;
@@ -435,6 +435,17 @@ async function compileActionPreview({
         },
       });
     }
+  }
+
+  // Post-filter empty-plan guard: NEVER emit an empty PREVIEW_READY after validation/dedupe/email filtering
+  if (mutationsPreview.length === 0 && emailsPreview.length === 0) {
+    const droppedEmails = (Array.isArray(emails) ? emails.length : 0) - emailsPreview.length;
+    const err = new AppError(
+      `Compiled action plan is empty after validating mutations and deliverable emails (input mutations=${cleanMutations.length}, skipped/invalid emails=${droppedEmails}). Provide valid mutations or deliverable recipient emails, or respond in plain text explaining why 0 records qualified.`,
+      400
+    );
+    err.code = 'EMPTY_COMPILED_PLAN';
+    throw err;
   }
 
   const singleTableName = mutatedTablesSet.size === 1 ? Array.from(mutatedTablesSet)[0] : null;
@@ -870,10 +881,12 @@ async function commitActionPreview({
   }
   DISPATCHED_EMAILS_BY_WORKFLOW.set(workflowId, dispatchedEmails);
 
-  // Post-Commit Side Effect 4: Working Set + Compact 5-Turn Memory
+  // Post-Commit Side Effect 4: Working Set + Session Mutation Ledger + Compact 5-Turn Memory
   const effectiveSessionId = sessionId || workflow.session_id || `ws:${businessId}:user`;
   if (mutatedTablesSet.size > 0) {
     const wsTablesPatch = {};
+    const recentCommits = [];
+    const committedAt = new Date().toISOString();
     for (const [tbl, muts] of committedMutationsByTable.entries()) {
       wsTablesPatch[tbl] = {
         primary_key_column: muts[0]?._identifier_col || 'id',
@@ -884,10 +897,24 @@ async function commitActionPreview({
           .filter((m) => m.operation === 'delete')
           .map((m) => ({ id: String(m.row_identifier), reason: 'Deleted in confirmed workflow' })),
       };
+      const opSummary = Array.from(new Set(muts.map((m) => m.operation))).join('/');
+      const keyFields = Array.from(
+        new Set(
+          muts.flatMap((m) => Object.keys(m.changes || {})).slice(0, 4)
+        )
+      ).join(', ');
+      recentCommits.push({
+        table_name: tbl,
+        operation: opSummary,
+        row_ids: muts.map((m) => String(m.row_identifier)).slice(0, 25),
+        summary: keyFields ? `changed: ${keyFields}` : '',
+        committed_at: committedAt,
+      });
     }
     await updateWorkingSet(businessId, effectiveSessionId, {
       mode: 'merge',
       tables: wsTablesPatch,
+      recentCommittedMutations: recentCommits,
     }).catch(() => {});
   }
 

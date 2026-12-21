@@ -5,6 +5,7 @@ const { buildCacheOrderedPrompt } = require('../llm/promptTemplates');
 const { invokeStructuredLLM } = require('../llm/structuredOutputService');
 const {
   hybridSearchDocumentChunks,
+  fetchAllDocumentChunks,
   verifyCitations,
   resolveRowIdentifier,
 } = require('../rag/crossRagService');
@@ -26,8 +27,12 @@ const {
 } = require('./workingSetStore');
 const { runIntentGate } = require('./intentGate');
 const { compileActionPreview, commitActionPreview } = require('./actionCompiler');
+const {
+  dedupeObservedRows,
+  validateStageActionPlanArgs,
+} = require('./engineHelpers');
 
-const MAX_STEPS = 4;
+const MAX_STEPS = 5;
 
 const ToolCallSchema = z.object({
   tool_name: z.enum([
@@ -76,11 +81,12 @@ const READ_TOOLS = [
   {
     name: 'fetch_doc_context',
     description:
-      'Search selected workspace documents via hybrid semantic + lexical RRF search.',
+      'Search selected workspace documents via hybrid semantic + lexical RRF search. Set fetch_all_chunks=true when importing/extracting all rows from a selected manifest document.',
     args_schema: {
       query: 'string',
       doc_ids: 'optional string[] (must be subset of selected docs)',
       top_k: 'optional number (default 6, max 10)',
+      fetch_all_chunks: 'optional boolean (load full ordered manifest up to token cap)',
     },
   },
   {
@@ -157,18 +163,20 @@ function sanitizeCustomerReply(rawText, allTables = [], customerContext = {}) {
   return text;
 }
 
-function formatRulesBlock(gate) {
+function buildWorkspaceRulesPayload(gate) {
   if (gate.rulesMode === 'force_injected') {
     if (!Array.isArray(gate.injectedRules) || gate.injectedRules.length === 0) {
-      return 'ACTIVE WORKSPACE RULES (MANDATORY CONSTRAINTS): None configured.';
+      return 'ACTIVE WORKSPACE RULES: None configured.';
     }
-    const items = gate.injectedRules.map(
-      (r) =>
-        `- [${r.title}] (${r.rule_type}${r.filename ? ` / ${r.filename}` : ''}): ${String(
-          r.resolved_content || ''
-        ).slice(0, 1200)}`
-    );
-    return `ACTIVE WORKSPACE RULES (MANDATORY CONSTRAINTS — MUST OBEY ALL):\n${items.join('\n')}`;
+    return [...gate.injectedRules]
+      .sort((a, b) => (Number(a.priority) || 100) - (Number(b.priority) || 100))
+      .map((r) => ({
+        title: r.title,
+        rule_type: r.rule_type,
+        filename: r.filename || null,
+        priority: Number(r.priority) || 100,
+        resolved_content: String(r.resolved_content || '').slice(0, 1000),
+      }));
   }
 
   const lines = [];
@@ -186,7 +194,7 @@ function formatRulesBlock(gate) {
     lines.push('MATCHED WORKSPACE RULES:');
     for (const r of gate.injectedRules) {
       lines.push(
-        `- [${r.title}]: ${String(r.resolved_content || '').slice(0, 1200)}`
+        `- [${r.title}]: ${String(r.resolved_content || '').slice(0, 1000)}`
       );
     }
   }
@@ -374,6 +382,33 @@ function pickTableRowId(row, tbl, pkCol, fallbackIdx, isPrimary, highlightedRows
       if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();
     }
   }
+  // Dynamic foreign-key column fallback for joined rows (e.g., target_unit_id -> hospital_units.unit_id)
+  if (!isPrimary && row && typeof row === 'object') {
+    const lowerPk = String(pkCol || '').toLowerCase();
+    const fkSuffixes = [
+      ...(lowerPk && lowerPk !== 'id' ? [`_${lowerPk}`] : []),
+      `_${singular.toLowerCase()}_id`,
+      `_${tbl.toLowerCase()}_id`,
+    ];
+    for (const [k, v] of Object.entries(row)) {
+      if (v === undefined || v === null || String(v).trim() === '') continue;
+      const lk = k.toLowerCase();
+      if (fkSuffixes.some((sfx) => lk === sfx.slice(1) || lk.endsWith(sfx))) {
+        return String(v).trim();
+      }
+    }
+    // Also match any secondary table identifier column present in the joined row
+    const secIdCols = cols
+      .filter((c) => c?.semantic_role === 'identifier' && c?.column_name)
+      .map((c) => String(c.column_name).toLowerCase());
+    for (const [k, v] of Object.entries(row)) {
+      if (v === undefined || v === null || String(v).trim() === '') continue;
+      const lk = k.toLowerCase();
+      if (secIdCols.some((idCol) => idCol !== 'id' && (lk === idCol || lk.endsWith(`_${idCol}`)))) {
+        return String(v).trim();
+      }
+    }
+  }
   if (isPrimary) {
     const hId = highlightedRows?.[fallbackIdx]?.row_identifier;
     if (hId !== undefined && hId !== null && String(hId).trim() !== '') return String(hId).trim();
@@ -471,6 +506,10 @@ async function runWorkspaceAgent({
 
   const allowActionTools = !isCustomer && gate.mode === 'ACTION';
   const isTurn2Resolution = Boolean(resolutionWorkflowId);
+  const effectiveMaxSteps =
+    allowActionTools && (gate.allowedTables.length >= 2 || gate.allowedDocs.length > 0)
+      ? 6
+      : MAX_STEPS;
   const activeTools = allowActionTools
     ? [
         ...READ_TOOLS,
@@ -486,12 +525,29 @@ async function runWorkspaceAgent({
     : {};
   const observedRowsFlat = [];
   const observedHighlightedRows = [];
+  // Seed Turn 2 resolution with Turn 1 observed rows (deduplicated) so it compiles immediately
+  if (isTurn2Resolution && initialObservedRowsByTable) {
+    const seededMetaMap = new Map(
+      (gate.allowedTables || []).map((t) => [String(t.table_name).toLowerCase(), t])
+    );
+    for (const [tbl, rows] of Object.entries(initialObservedRowsByTable)) {
+      if (!Array.isArray(rows) || rows.length === 0) continue;
+      const pkCol = seededMetaMap.get(String(tbl).toLowerCase())?.primary_key_column || 'id';
+      const incoming = rows.slice(0, 60).map((r, idx) => ({
+        table_name: tbl,
+        row_identifier: String(r?.[pkCol] ?? resolveRowIdentifier(r, idx + 1)),
+        row_data: r,
+      }));
+      dedupeObservedRows(observedHighlightedRows, observedRowsFlat, incoming);
+    }
+  }
   const observedCitations = [];
   const stepObservations = [];
   let unselectedHint = null;
   let stepsExecuted = 0;
   let dynamicRulesMode = gate.rulesMode;
   const tableSamplesText = buildTableSamplesBlock(gate.allowedTables);
+  const joinHintsLine = buildCandidateJoinHints(gate.allowedTables);
 
   const allowedTableNames = gate.allowedTables.map((t) => t.table_name);
   const workspaceTableNames = gate.allTables.map((t) => t.table_name);
@@ -499,7 +555,7 @@ async function runWorkspaceAgent({
     gate.allowedDocs.map((d) => String(d.doc_id || d.id || '').trim()).filter(Boolean)
   );
 
-  for (let step = 1; step <= MAX_STEPS; step += 1) {
+  for (let step = 1; step <= effectiveMaxSteps; step += 1) {
     stepsExecuted = step;
 
     const selectedDocsLine =
@@ -509,16 +565,15 @@ async function runWorkspaceAgent({
             .join(', ')}`
         : 'SELECTED DOCS: None selected.';
 
-    const joinHintsLine = buildCandidateJoinHints(gate.allowedTables);
     const extraParts = [
-      `RESPONSE CONTRACT: Return strict JSON matching { "thought"?: string, "action": "call_tools"|"final_answer", "tool_calls"?: [{ "tool_name", "args" }], "final_answer"?: { "answer", "category"?, "missing_information"?, "citations"?, "unselected_sources_hint"? } }.`,
-      `EXECUTION MODE: ${gate.mode}${isCustomer ? ' (CUSTOMER READ-ONLY — NEVER reveal internal table names, raw SQL column names, internal emails, or other customers PII)' : ''}.`,
+      `RESPONSE CONTRACT: Strict JSON { "thought"?: string, "action": "call_tools"|"final_answer", "tool_calls"?: [{ "tool_name", "args" }], "final_answer"?: { "answer", "category"?, "missing_information"?, "citations"?, "unselected_sources_hint"? } }.`,
+      `EXECUTION MODE: ${gate.mode}${gate.actionSubtype && gate.actionSubtype !== 'none' ? ` (${gate.actionSubtype})` : ''}${isCustomer ? ' (CUSTOMER READ-ONLY — NEVER reveal internal table names, raw SQL column names, internal emails, or other customers PII)' : ''}.`,
       selectedDocsLine,
-      joinHintsLine,
-      formatRulesBlock(gate),
-      formatWorkingSetForPrompt(workingSet, 400),
+      step === 1
+        ? 'STEP 1 EFFICIENCY: Batch independent read calls (run_sql_query, fetch_doc_context) in parallel inside a single step whenever possible.'
+        : '',
       gate.unselectedCatalog
-        ? `UNSELECTED WORKSPACE SOURCES (DO NOT query directly; inform user if requested): ${gate.unselectedCatalog}`
+        ? `UNSELECTED SOURCES (DO NOT query directly; inform user if requested): ${gate.unselectedCatalog}`
         : '',
       gate.expandedQueries?.length > 0
         ? `EXPANDED QUERIES: ${gate.expandedQueries.join(' | ')}`
@@ -526,11 +581,20 @@ async function runWorkspaceAgent({
       isCustomer && customerContext && Object.keys(customerContext).length > 0
         ? `CUSTOMER CONTEXT: ${JSON.stringify(customerContext)}`
         : '',
+      gate.requiresDocumentIntake
+        ? 'DOCUMENT INTAKE PRIORITY: Call fetch_doc_context with fetch_all_chunks=true on the selected manifest document(s) in Step 1, extract every requested record, and stage operation="create" rows via stage_action_plan.'
+        : '',
+      gate.actionSubtype === 'email_only'
+        ? 'EMAIL-ONLY REQUEST: Draft emails ONLY (mutations MUST be []). Base recipients strictly on verified rows or recent committed mutations. If 0 rows were actually mutated/eligible, reply honestly via final_answer instead of fabricating emails.'
+        : '',
+      gate.actionSubtype === 'mutate_only'
+        ? 'MUTATION-ONLY REQUEST: Stage table mutations ONLY (emails MUST be [] unless an active workspace rule mandates email notifications).'
+        : '',
       gate.prefersClarification
         ? 'CLARIFICATION DIRECTIVE: Surface policy conflicts/options BEFORE staging writes. Call request_clarification (never reply in plain prose or stage writes prematurely).'
         : '',
       allowActionTools
-        ? 'ACTION MODE RULE: Never fulfill mutation, email-drafting, or conflict-clarification requests in plain prose final_answer. Always finish via stage_action_plan or request_clarification.'
+        ? 'ACTION MODE RULE: Never summarize mutations, emails, or policy conflicts in plain prose final_answer. Finish via stage_action_plan (bare scalar row_identifier; final scalar values for numeric columns) or request_clarification.'
         : '',
       resolutionContextNote ? `SOCRATIC TURN 2 RESOLUTION:\n${resolutionContextNote}` : '',
     ].filter(Boolean);
@@ -539,6 +603,9 @@ async function runWorkspaceAgent({
       entity: isCustomer ? 'customer' : 'user',
       toolDefinitions: activeTools,
       tables: formatTablesForCachePrompt(gate.allowedTables),
+      joinHints: joinHintsLine,
+      workingSetText: formatWorkingSetForPrompt(workingSet, 400),
+      workspaceRules: buildWorkspaceRulesPayload(gate),
       memoryTurns,
       rrfChunks: observedChunks,
       sqlObservations: stepObservations,
@@ -558,15 +625,21 @@ async function runWorkspaceAgent({
       zodSchema: AgentStepSchema,
       modelTier: 'reasoning',
       stage: `engine_step_${step}`,
-      maxInputTokens: 4150,
+      maxInputTokens: 3650,
     });
 
     const parsed = stepRes.data;
 
     if (parsed.action === 'final_answer' && parsed.final_answer) {
-      // Blocker 1: Reject premature prose exit in ACTION mode; on MAX_STEPS fall through to CLARIFICATION_REQUIRED
-      if (allowActionTools && !unselectedHint) {
-        if (step < MAX_STEPS) {
+      const allowTruthfulEmptyEmailExit =
+        gate.actionSubtype === 'email_only' &&
+        (!Array.isArray(workingSet?.recent_committed_mutations) ||
+          workingSet.recent_committed_mutations.length === 0) &&
+        /\b(?:no|none|zero|0)\b/i.test(String(parsed.final_answer.answer || ''));
+
+      // Blocker 1: Reject premature prose exit in ACTION mode (unless unselected hint or truthful 0-eligible email exit)
+      if (allowActionTools && !unselectedHint && !allowTruthfulEmptyEmailExit) {
+        if (step < effectiveMaxSteps) {
           stepObservations.push({
             step,
             results: [{
@@ -703,8 +776,11 @@ async function runWorkspaceAgent({
               for (const tbl of sqlRes.tablesUsed) {
                 observedRowsByTable[tbl] = sqlRes.rows;
               }
-              observedRowsFlat.push(...sqlRes.rows.slice(0, 100));
-              observedHighlightedRows.push(...sqlRes.highlightedRows);
+              dedupeObservedRows(
+                observedHighlightedRows,
+                observedRowsFlat,
+                sqlRes.highlightedRows
+              );
               observedCitations.push(...sqlRes.citations);
 
               // Honor explicit update_working_set when non-empty; otherwise deterministically auto-hydrate
@@ -765,6 +841,7 @@ async function runWorkspaceAgent({
                 tables_used: sqlRes.tablesUsed,
                 row_count: sqlRes.rowCount,
                 rows: sqlRes.rows.slice(0, 60),
+                ...(sqlRes.missing_pk_warning ? { missing_pk_warning: sqlRes.missing_pk_warning } : {}),
                 ...(sqlRes.zero_row_join_hint ? { zero_row_join_hint: sqlRes.zero_row_join_hint } : {}),
               };
             } catch (err) {
@@ -793,13 +870,21 @@ async function runWorkspaceAgent({
                 };
               }
 
-              const chunks = await hybridSearchDocumentChunks({
-                workspaceId: businessId,
-                query: String(args.query || prompt),
-                expandedQueries: gate.expandedQueries,
-                docIds: scopedDocIds,
-                topK: Math.min(10, Math.max(1, Number(args.top_k) || 6)),
-              });
+              const useAllChunks =
+                args.fetch_all_chunks === true || gate.requiresDocumentIntake === true;
+              const chunks = useAllChunks
+                ? await fetchAllDocumentChunks({
+                    workspaceId: businessId,
+                    docIds: scopedDocIds,
+                    maxTokens: 1600,
+                  })
+                : await hybridSearchDocumentChunks({
+                    workspaceId: businessId,
+                    query: String(args.query || prompt),
+                    expandedQueries: gate.expandedQueries,
+                    docIds: scopedDocIds,
+                    topK: Math.min(10, Math.max(1, Number(args.top_k) || 6)),
+                  });
 
               for (const c of chunks) {
                 if (!observedChunks.some((ex) => ex.chunk_id === c.chunk_id)) {
@@ -808,16 +893,14 @@ async function runWorkspaceAgent({
                 if (c.citation) observedCitations.push(c.citation);
               }
 
+              // Return compact metadata only to avoid duplicating full chunk text in BOTH rrf_chunks and stepObservations.
               return {
                 tool_name: 'fetch_doc_context',
                 ok: true,
+                mode: useAllChunks ? 'full_ordered_document' : 'hybrid_rrf',
                 count: chunks.length,
-                chunks: chunks.map((c) => ({
-                  chunk_id: c.chunk_id,
-                  filename: c.filename,
-                  locator: c.locator,
-                  raw_text: String(c.raw_text || '').slice(0, 700),
-                })),
+                locators: chunks.map((c) => `${c.filename || 'doc'}#${c.locator || c.chunk_index || 0}`).slice(0, 12),
+                note: 'Loaded chunk texts are available ONCE in the DOCUMENT CHUNKS section above.',
               };
             } catch (err) {
               return {
@@ -863,7 +946,7 @@ async function runWorkspaceAgent({
                   title: r.title,
                   rule_type: r.rule_type,
                   resolution_mode: r.resolution_mode,
-                  resolved_content: String(r.resolved_content || '').slice(0, 1500),
+                  resolved_content: String(r.resolved_content || '').slice(0, 400),
                 })),
               };
             } catch (err) {
@@ -890,7 +973,7 @@ async function runWorkspaceAgent({
       if (termCall.tool_name === 'request_clarification') {
         // Guard 2: Never re-ask Turn 1 clarification after user already selected an option in Turn 2
         if (isTurn2Resolution) {
-          if (step < MAX_STEPS) {
+          if (step < effectiveMaxSteps) {
             stepObservations.push({
               step,
               results: [{
@@ -969,11 +1052,28 @@ async function runWorkspaceAgent({
       }
 
       if (termCall.tool_name === 'stage_action_plan') {
-        const plannedMutations = Array.isArray(args.mutations) ? args.mutations : [];
-        const plannedEmails = Array.isArray(args.emails) ? args.emails : [];
+        const validatedArgs = validateStageActionPlanArgs(args);
+        if (!validatedArgs.ok) {
+          if (step < effectiveMaxSteps) {
+            stepObservations.push({
+              step,
+              results: [{
+                guard: 'INVALID_ACTION_PLAN_ARGS',
+                errors: validatedArgs.errors,
+                message: 'Fix stage_action_plan arguments (every update/delete needs a bare scalar row_identifier and non-empty updates) and re-call stage_action_plan.',
+              }],
+            });
+            continue;
+          }
+          break;
+        }
+
+        const plannedMutations = validatedArgs.mutations;
+        const plannedEmails = validatedArgs.emails;
+
         // Guard 1: Reject empty/no-op action plans (e.g., stripped by fallback Zod repair)
         if (plannedMutations.length === 0 && plannedEmails.length === 0) {
-          if (step < MAX_STEPS) {
+          if (step < effectiveMaxSteps) {
             stepObservations.push({
               step,
               results: [{
@@ -985,27 +1085,62 @@ async function runWorkspaceAgent({
           }
           break;
         }
+
+        // Guard 3: Block unsolicited table mutations on email_only requests
+        if (gate.actionSubtype === 'email_only' && plannedMutations.length > 0) {
+          if (step < effectiveMaxSteps) {
+            stepObservations.push({
+              step,
+              results: [{
+                guard: 'EMAIL_ONLY_MUTATION_BLOCKED',
+                message: 'This is an EMAIL-ONLY request. Do NOT stage table mutations (set mutations: []). Draft individualized emails in the emails array instead.',
+              }],
+            });
+            continue;
+          }
+          break;
+        }
+
         const rawCits =
-          Array.isArray(args.citations) && args.citations.length > 0
-            ? args.citations
-            : observedCitations;
+          validatedArgs.citations.length > 0 ? validatedArgs.citations : observedCitations;
         const verified = verifyCitations(rawCits, observedChunks, observedRowsFlat);
         const finalCitations = verified.length > 0 ? verified : observedCitations.slice(0, 8);
 
-        const preview = await compileActionPreview({
-          businessId,
-          workflowId: resolutionWorkflowId || null,
-          workflowType: args.workflow_type || null,
-          prompt,
-          mutations: plannedMutations,
-          emails: plannedEmails,
-          citations: finalCitations,
-          workingSet,
-          observedRowsByTable,
-          explicitlyRequestsEmail: gate.explicitlyRequestsEmail,
-          allowExcludedOverride,
-          sessionId: effectiveSessionId,
-        });
+        let preview;
+        try {
+          preview = await compileActionPreview({
+            businessId,
+            workflowId: resolutionWorkflowId || null,
+            workflowType: validatedArgs.workflow_type || null,
+            prompt,
+            mutations: plannedMutations,
+            emails: plannedEmails,
+            citations: finalCitations,
+            workingSet,
+            observedRowsByTable,
+            explicitlyRequestsEmail: gate.explicitlyRequestsEmail,
+            allowExcludedOverride,
+            sessionId: effectiveSessionId,
+          });
+        } catch (compileErr) {
+          if (
+            compileErr?.statusCode &&
+            compileErr.statusCode < 500 &&
+            step < effectiveMaxSteps
+          ) {
+            stepObservations.push({
+              step,
+              results: [{
+                guard: 'ACTION_COMPILE_ERROR',
+                code: compileErr.code || 'VALIDATION_ERROR',
+                message: compileErr.message,
+                hint: 'Fix the invalid row_identifier (bare scalar only), column name, scalar numeric value (never objects like {current,proposed} or {$inc}), or empty plan and re-call stage_action_plan.',
+              }],
+            });
+            continue;
+          }
+          throw compileErr;
+        }
 
         await recordTurnState({
           workspaceId: businessId,
@@ -1233,6 +1368,7 @@ async function resolveSocraticWorkflow({
     : {
         ...baseGate,
         mode: 'ACTION',
+        actionSubtype: baseGate.actionSubtype === 'none' ? 'mutate_only' : baseGate.actionSubtype,
         prefersClarification: false,
         explicitlyRequestsEmail: Boolean(
           workflow.explicitly_requests_email || baseGate.explicitlyRequestsEmail

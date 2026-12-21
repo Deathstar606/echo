@@ -1343,4 +1343,209 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
       setAdapterOverrides(null);
     }
   });
+
+  it('Test 15 (FAIL-02/03/05/06/09/04): Predicate ID normalization, retryable compile errors, empty-plan guard, email_only block, and static-system KV-cache budget', async () => {
+    const {
+      extractCanonicalRowIdentifier,
+      unwrapScalarMutationValue,
+      dedupeObservedRows,
+    } = require('../src/services/engine/engineHelpers');
+    const { buildCacheOrderedPrompt } = require('../src/services/llm/promptTemplates');
+
+    // FAIL-02: Predicate & object scalar row identifier extraction
+    assert.equal(extractCanonicalRowIdentifier("account_id = 'ACC-1001'"), 'ACC-1001');
+    assert.equal(extractCanonicalRowIdentifier('"Order_ID" = "ORD-2026-101"'), 'ORD-2026-101');
+    assert.equal(extractCanonicalRowIdentifier('t.work_order_id=WO-504'), 'WO-504');
+    assert.equal(extractCanonicalRowIdentifier({ backorder_id: 'BO-900' }, 'backorder_id'), 'BO-900');
+
+    // FAIL-03: Scalar unwrap vs relative expression rejection
+    assert.equal(unwrapScalarMutationValue('occupied_beds', { proposed: 12 }, false), 12);
+    assert.equal(unwrapScalarMutationValue('occupied_beds', { current: 10, value: 11 }, false), 11);
+    assert.throws(
+      () => unwrapScalarMutationValue('occupied_beds', { $inc: 1 }, false),
+      (err) => err.statusCode === 400 && err.code === 'INVALID_OBJECT_SCALAR'
+    );
+
+    // FAIL-01: Row deduplication across repeated steps
+    const hl = [];
+    const flat = [];
+    dedupeObservedRows(hl, flat, [
+      { table_name: 'backorders_dataset', row_identifier: 'BO-1', row_data: { backorder_id: 'BO-1' } },
+      { table_name: 'backorders_dataset', row_identifier: 'BO-2', row_data: { backorder_id: 'BO-2' } },
+    ]);
+    dedupeObservedRows(hl, flat, [
+      { table_name: 'backorders_dataset', row_identifier: 'BO-1', row_data: { backorder_id: 'BO-1' } },
+      { table_name: 'backorders_dataset', row_identifier: 'BO-3', row_data: { backorder_id: 'BO-3' } },
+    ]);
+    assert.equal(hl.length, 3);
+    assert.equal(flat.length, 3);
+
+    // FAIL-05: Post-filter empty plan rejection inside compileActionPreview
+    await assert.rejects(
+      () =>
+        compileActionPreview({
+          businessId: VELOURA_WS_ID,
+          mutations: [],
+          emails: [{ recipient_email: 'not-an-email', subject: 'Hi', body: 'Test' }],
+          explicitlyRequestsEmail: true,
+        }),
+      (err) => err.statusCode === 400 && err.code === 'EMPTY_COMPILED_PLAN'
+    );
+
+    // FAIL-09 & FAIL-04: Static blocks routed to systemPrompt; rules compacted cleanly inside budget
+    const built = buildCacheOrderedPrompt({
+      entity: 'user',
+      toolDefinitions: [{ name: 'run_sql_query', description: 'Read SQL' }],
+      tables: [{ table_name: 'orders', primary_key_column: 'Order_ID', columns_profile: [{ column_name: 'Order_ID', data_type: 'text' }] }],
+      joinHints: 'CANDIDATE_JOIN_HINTS: orders.sku = inventory.sku',
+      workspaceRules: Array.from({ length: 5 }, (_, idx) => ({
+        title: `Rule ${idx + 1}`,
+        rule_type: 'document',
+        priority: (idx + 1) * 10,
+        resolved_content: `Constraint details for rule ${idx + 1}. `.repeat(60),
+      })),
+      workingSetText: 'PINNED MULTI-TABLE WORKING SET:\n- Table orders: active=2 [ORD-1, ORD-2]',
+      userPrompt: 'Process orders',
+    });
+    const budgeted = enforceTokenBudget(built.blocks, 2500);
+    assert.ok(budgeted.systemPrompt.includes('AVAILABLE TOOLS'));
+    assert.ok(budgeted.systemPrompt.includes('WORKSPACE TABLE METADATA'));
+    assert.ok(budgeted.systemPrompt.includes('CANDIDATE_JOIN_HINTS'));
+    assert.ok(!budgeted.userPrompt.includes('AVAILABLE TOOLS'));
+    assert.ok(budgeted.userPrompt.includes('ACTIVE WORKSPACE RULES'));
+    assert.ok(budgeted.estimatedTokens <= 2500, `Expected <=2500 tokens, got ${budgeted.estimatedTokens}`);
+
+    // FAIL-03 + FAIL-06 live agent loop: retryable compile error & email_only mutation block
+    const sessionRetry = `${testSessionPrefix}-g15`;
+    try {
+      let stepCall = 0;
+      let sawCompileErr = false;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              action_subtype: 'mutate_only',
+              expanded_queries: ['update backorder'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          stepCall += 1;
+          if (stepCall === 1) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [{
+                tool_name: 'stage_action_plan',
+                args: {
+                  mutations: [{
+                    table_name: 'backorders_dataset',
+                    operation: 'update',
+                    row_identifier: testBoPass.backorder_id,
+                    updates: { quantity_allocated: { $inc: 2 } },
+                  }],
+                },
+              }],
+            });
+          }
+          if (userPrompt.includes('ACTION_COMPILE_ERROR')) sawCompileErr = true;
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [{
+              tool_name: 'stage_action_plan',
+              args: {
+                mutations: [{
+                  table_name: 'backorders_dataset',
+                  operation: 'update',
+                  row_identifier: `backorder_id = '${testBoPass.backorder_id}'`,
+                  updates: { quantity_allocated: 10 },
+                }],
+              },
+            }],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const selfHealed = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Update test backorder allocated quantity.',
+        sessionId: sessionRetry,
+        selectedSources: { tables: ['backorders_dataset'], document_ids: [] },
+      });
+      createdWorkflowIds.push(selfHealed.workflow_id);
+      assert.equal(sawCompileErr, true, 'Invalid object scalar must trigger retryable ACTION_COMPILE_ERROR');
+      assert.equal(selfHealed.status, 'PREVIEW_READY');
+      assert.equal(selfHealed.mutations_preview[0].row_identifier, testBoPass.backorder_id);
+
+      // Email-only request blocks unsolicited mutations
+      let emailStep = 0;
+      let sawEmailOnlyGuard = false;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              action_subtype: 'email_only',
+              expanded_queries: ['notify customer'],
+              explicitly_requests_email: true,
+              explicit_rule_references: [],
+            });
+          }
+          emailStep += 1;
+          if (emailStep === 1) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [{
+                tool_name: 'stage_action_plan',
+                args: {
+                  mutations: [{
+                    table_name: 'backorders_dataset',
+                    operation: 'update',
+                    row_identifier: testBoPass.backorder_id,
+                    updates: { fulfillment_status: 'Shipped' },
+                  }],
+                  emails: [],
+                },
+              }],
+            });
+          }
+          if (userPrompt.includes('EMAIL_ONLY_MUTATION_BLOCKED')) sawEmailOnlyGuard = true;
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [{
+              tool_name: 'stage_action_plan',
+              args: {
+                mutations: [],
+                emails: [{
+                  recipient_email: 'alice.pass@example.com',
+                  subject: 'Order Update',
+                  body: 'Your order is confirmed.',
+                }],
+              },
+            }],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Unexpected Gemini call');
+        },
+      });
+
+      const emailRes = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Send an email to the customer notifying them of the update.',
+        sessionId: sessionRetry,
+        selectedSources: { tables: ['backorders_dataset'], document_ids: [] },
+      });
+      createdWorkflowIds.push(emailRes.workflow_id);
+      assert.equal(sawEmailOnlyGuard, true, 'email_only turn must block unsolicited table mutations');
+      assert.equal(emailRes.status, 'PREVIEW_READY');
+      assert.equal(emailRes.mutations_preview.length, 0);
+      assert.equal(emailRes.emails_preview.length, 1);
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
 });

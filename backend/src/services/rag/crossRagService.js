@@ -1329,6 +1329,70 @@ async function retrieveCrossDocumentContext({
   };
 }
 
+/**
+ * Loads all active ordered chunks for explicitly selected document(s) up to `maxTokens`,
+ * ensuring multi-page manifest/intake documents never drop rows during `create` syncs.
+ */
+async function fetchAllDocumentChunks({
+  workspaceId,
+  docIds = [],
+  maxTokens = 2200,
+} = {}) {
+  const cleanWs = String(workspaceId || '').trim();
+  const cleanDocIds = (Array.isArray(docIds) ? docIds : [])
+    .map((id) => String(id || '').trim())
+    .filter(Boolean);
+  if (!cleanWs || cleanDocIds.length === 0) return [];
+
+  const safeMaxTokens = Math.max(400, Math.min(4000, Number(maxTokens) || 2200));
+
+  if (!isLivePostgresPool()) {
+    const allChunks = await getChunksForBusiness(cleanWs);
+    const idSet = new Set(cleanDocIds.map((id) => id.toLowerCase()));
+    const filtered = (Array.isArray(allChunks) ? allChunks : [])
+      .filter((c) => idSet.has(String(c.doc_id || c.workspace_document_id || '').toLowerCase()) && c.is_active !== false)
+      .sort((a, b) => (a.page_number || 0) - (b.page_number || 0) || (a.chunk_index || 0) - (b.chunk_index || 0));
+    const out = [];
+    let tok = 0;
+    for (const c of filtered) {
+      const est = Math.ceil(String(c.raw_text || '').length / 3.2);
+      if (out.length > 0 && tok + est > safeMaxTokens) break;
+      out.push({ ...c, isReferencedDocument: true, citation: buildDocumentCitation(c) });
+      tok += est;
+    }
+    return out;
+  }
+
+  const res = await query(
+    `SELECT chunk_id, doc_id, COALESCE(workspace_document_id, doc_id) AS workspace_document_id,
+            workspace_id, workspace_id AS business_id, filename, page_number, chunk_index,
+            section_title, locator, breadcrumb_header, raw_text, enriched_text,
+            extracted_entities, doc_type, is_active, token_count, overlap_chars
+     FROM workspace_document_chunks
+     WHERE workspace_id = $1
+       AND is_active = true
+       AND doc_id = ANY($2::uuid[])
+     ORDER BY doc_id ASC, page_number ASC, chunk_index ASC;`,
+    [cleanWs, cleanDocIds]
+  );
+
+  const out = [];
+  let cumulativeTokens = 0;
+  for (const r of res?.rows || []) {
+    const est = Number(r.token_count) > 0
+      ? Number(r.token_count)
+      : Math.ceil(String(r.raw_text || '').length / 3.2);
+    if (out.length > 0 && cumulativeTokens + est > safeMaxTokens) break;
+    out.push({
+      ...r,
+      isReferencedDocument: true,
+      citation: buildDocumentCitation(r),
+    });
+    cumulativeTokens += est;
+  }
+  return out;
+}
+
 module.exports = {
   cosineSimilarity,
   computeBm25Score,
@@ -1341,6 +1405,7 @@ module.exports = {
   retrieveHybridDocumentChunks,
   coalescePageMicroChunks,
   fetchReferencedDocumentCoalescedChunks,
+  fetchAllDocumentChunks,
   verifyCitations,
   loadTableRowsForSchema,
   retrieveCrossDocumentContext,

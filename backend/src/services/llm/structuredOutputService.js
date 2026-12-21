@@ -1,5 +1,6 @@
 const AppError = require('../../utils/AppError');
 const { invokeLLM } = require('./llmGatewayService');
+const { formatSchemaInstructionForPrompt } = require('./providerAdapters');
 const {
   DEFAULT_MAX_INPUT_TOKENS,
   enforceTokenBudget,
@@ -266,11 +267,16 @@ async function invokeStructuredLLM({
           },
         ];
 
+  const schemaHint = jsonSchema ? null : buildZodSchemaHint(zodSchema);
+  const schemaInstruction = formatSchemaInstructionForPrompt(jsonSchema || schemaHint);
+  // Reserve exact schema instruction overhead + 80 tokens for chat framing/tokenizer variance
+  const schemaOverheadTokens = estimateTokens(schemaInstruction) + (schemaInstruction ? 80 : 0);
+  const effectiveBudgetCap = Math.max(1600, maxInputTokens - schemaOverheadTokens);
+
   const budgeted = enforceTokenBudget(blocks, {
-    maxTokens: maxInputTokens,
+    maxTokens: effectiveBudgetCap,
     priorityTokens,
   });
-  const schemaHint = jsonSchema ? null : buildZodSchemaHint(zodSchema);
   const startedAt = Date.now();
   const isCustomProvider =
     typeof (providerFn || providerOverride) === 'function';

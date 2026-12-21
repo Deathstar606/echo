@@ -204,10 +204,22 @@ function formatSqlObservationItems(observations = []) {
   return `TOOL & POSTGRESQL OBSERVATIONS:\n${parts.join('\n')}`;
 }
 
+function formatWorkspaceRulesItems(items = []) {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  const lines = items.map((r) => {
+    if (typeof r === 'string') return r;
+    const maxLen = Number.isFinite(Number(r._maxChars)) ? Number(r._maxChars) : 1000;
+    const raw = String(r.resolved_content || '').trim();
+    const clipped = raw.length > maxLen ? `${raw.slice(0, maxLen - 3)}...` : raw;
+    return `- [${r.title}] (${r.rule_type || 'rule'}${r.filename ? ` / ${r.filename}` : ''}): ${clipped}`;
+  });
+  return `ACTIVE WORKSPACE RULES (MANDATORY CONSTRAINTS — MUST OBEY ALL):\n${lines.join('\n')}`;
+}
+
 /**
  * Builds an ordered prompt block array maximizing prefix cache hits:
- * Block 1 (Static Prefix): System Prompt -> Tool Definitions -> Serialized Table Metadata
- * Block 2 (Dynamic Suffix): 5-Turn Memory -> Top-K RRF Chunks (lowest->highest) -> SQL Rows/Observations -> User Prompt
+ * Block 1 (Static Prefix -> system role): System Prompt -> Tool Definitions -> Serialized Table Metadata (+ join hints)
+ * Block 2 (Dynamic Suffix -> user role): Working Set -> Workspace Rules -> 5-Turn Memory -> Top-K RRF Chunks (lowest->highest) -> SQL Rows/Observations -> User Prompt
  *
  * @param {object} params
  */
@@ -216,7 +228,10 @@ function buildCacheOrderedPrompt({
   toolDefinitions = null,
   tables = [],
   targetTableNames = [],
+  joinHints = '',
   fewShotExamples = null,
+  workingSetText = '',
+  workspaceRules = null,
   memoryTurns = [],
   rrfChunks = [],
   sqlObservations = [],
@@ -234,7 +249,7 @@ function buildCacheOrderedPrompt({
   const chunksLowestFirst = [...sortedChunksHighFirst].reverse();
 
   const blocks = [
-    // --- BLOCK 1: STATIC CACHEABLE PREFIX ---
+    // --- BLOCK 1: STATIC CACHEABLE PREFIX (sent in `system` role) ---
     {
       id: 'system_prompt',
       role: 'static',
@@ -254,12 +269,17 @@ function buildCacheOrderedPrompt({
     });
   }
 
+  const staticMetaParts = [
+    `WORKSPACE TABLE METADATA:\n${formatSerializedTables(tables, targetTableNames)}`,
+    joinHints ? String(joinHints).trim() : '',
+  ].filter(Boolean);
+
   blocks.push({
     id: 'table_metadata',
     role: 'static',
     kind: 'table_metadata',
     protected: true,
-    content: `WORKSPACE TABLE METADATA:\n${formatSerializedTables(tables, targetTableNames)}`,
+    content: staticMetaParts.join('\n\n'),
   });
 
   if (Array.isArray(fewShotExamples) && fewShotExamples.length > 0) {
@@ -272,7 +292,36 @@ function buildCacheOrderedPrompt({
     });
   }
 
-  // --- BLOCK 2: DYNAMIC PER-TURN SUFFIX ---
+  // --- BLOCK 2: DYNAMIC PER-TURN SUFFIX (sent in `user` role) ---
+  if (workingSetText && String(workingSetText).trim()) {
+    blocks.push({
+      id: 'working_set',
+      role: 'dynamic',
+      kind: 'working_set',
+      protected: false,
+      content: String(workingSetText).trim(),
+    });
+  }
+
+  if (Array.isArray(workspaceRules) && workspaceRules.length > 0) {
+    blocks.push({
+      id: 'workspace_rules',
+      role: 'dynamic',
+      kind: 'workspace_rules',
+      protected: false,
+      items: workspaceRules,
+      render: formatWorkspaceRulesItems,
+    });
+  } else if (typeof workspaceRules === 'string' && workspaceRules.trim()) {
+    blocks.push({
+      id: 'workspace_rules',
+      role: 'dynamic',
+      kind: 'workspace_rules',
+      protected: false,
+      content: workspaceRules.trim(),
+    });
+  }
+
   if (Array.isArray(memoryTurns) && memoryTurns.length > 0) {
     blocks.push({
       id: 'turn_memory',
@@ -345,6 +394,7 @@ module.exports = {
   CUSTOMER_CARE_SYSTEM_PROMPT,
   buildCacheOrderedPrompt,
   formatSerializedTables,
+  formatWorkspaceRulesItems,
   formatMemoryItems,
   formatChunkItems,
   formatSqlObservationItems,

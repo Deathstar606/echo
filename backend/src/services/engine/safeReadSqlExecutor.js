@@ -407,6 +407,34 @@ async function executeSafeReadSql({
 
   const primaryTable = canonicalTables[0] || null;
   const primarySchema = primaryTable ? schemasByTable.get(primaryTable) || null : null;
+  const metaByTable = new Map(
+    (Array.isArray(tableMetadataList) ? tableMetadataList : [])
+      .filter((t) => t?.table_name)
+      .map((t) => [String(t.table_name).toLowerCase(), t])
+  );
+
+  const pickProjectedPk = (row, tbl) => {
+    if (!row || typeof row !== 'object' || !tbl) return '';
+    const meta = metaByTable.get(String(tbl).toLowerCase());
+    const pkCol = meta?.primary_key_column || schemasByTable.get(tbl)?.primaryKey || 'id';
+    const singular = tbl.endsWith('s') && tbl.length > 2 ? tbl.slice(0, -1) : tbl;
+    const candidates = [`${tbl}_${pkCol}`, `${tbl}.${pkCol}`, `${singular}_${pkCol}`, pkCol];
+    for (const c of candidates) {
+      const val = row[c];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        return String(val).trim();
+      }
+    }
+    const lowerPk = String(pkCol).toLowerCase();
+    for (const [k, v] of Object.entries(row)) {
+      if (v === undefined || v === null || String(v).trim() === '') continue;
+      const lk = k.toLowerCase();
+      if (lk === lowerPk || (lowerPk !== 'id' && lk.endsWith(`_${lowerPk}`))) {
+        return String(v).trim();
+      }
+    }
+    return '';
+  };
 
   const citations = canonicalTables.map((tbl) => ({
     source_type: 'table',
@@ -420,12 +448,36 @@ async function executeSafeReadSql({
   }));
 
   const highlightedRows = primaryTable
-    ? rows.slice(0, 100).map((row, idx) => ({
-        table_name: primaryTable,
-        row_identifier: String(resolveRowIdentifier(row, idx + 1, primarySchema)),
-        row_data: row,
-      }))
+    ? rows.slice(0, 100).map((row, idx) => {
+        const metaPk = pickProjectedPk(row, primaryTable);
+        const resolved = metaPk || String(resolveRowIdentifier(row, idx + 1, primarySchema));
+        return {
+          table_name: primaryTable,
+          row_identifier: resolved,
+          row_data: row,
+        };
+      })
     : [];
+
+  let missingPkWarning = null;
+  if (rows.length > 0) {
+    const missingPks = [];
+    for (const tbl of canonicalTables) {
+      const meta = metaByTable.get(String(tbl).toLowerCase());
+      const pkCol = meta?.primary_key_column || schemasByTable.get(tbl)?.primaryKey || 'id';
+      const found = pickProjectedPk(rows[0], tbl);
+      if (!found && pkCol) {
+        missingPks.push(`${tbl}.${pkCol}`);
+      }
+    }
+    const hasGenericRowLabel = highlightedRows.some((h) => /^Row \d+$/i.test(h.row_identifier));
+    if (missingPks.length > 0 || hasGenericRowLabel) {
+      missingPkWarning =
+        missingPks.length > 0
+          ? `Missing PK column(s) in SELECT: ${missingPks.join(', ')} — include them in SELECT for accurate row linking and updates.`
+          : 'Query returned generic Row N labels — include primary key columns in SELECT.';
+    }
+  }
 
   return {
     ok: true,
@@ -435,6 +487,7 @@ async function executeSafeReadSql({
     citations,
     highlightedRows,
     executedSql,
+    ...(missingPkWarning ? { missing_pk_warning: missingPkWarning } : {}),
     ...(canonicalTables.length >= 2 && rows.length === 0
       ? { zero_row_join_hint: buildSchemaDiagnostics(tableMetadataList, canonicalTables) }
       : {}),

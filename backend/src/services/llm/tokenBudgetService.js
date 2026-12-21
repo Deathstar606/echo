@@ -23,7 +23,10 @@ const KEY_OR_CORE_FIELD_PATTERN =
 function estimateTokens(text) {
   const clean = String(text || '');
   if (!clean.trim()) return 0;
-  return Math.ceil(clean.length / 3.2);
+  // Dense JSON / symbol-heavy schemas tokenize closer to ~2.6 chars/token on Qwen/OSS BPE tokenizers.
+  const punctMatches = clean.match(/[{}\[\]":,_]/g);
+  const ratio = punctMatches && punctMatches.length / clean.length > 0.12 ? 2.6 : 3.1;
+  return Math.ceil(clean.length / ratio);
 }
 
 function renderBlockText(block) {
@@ -40,7 +43,9 @@ function measureBlocks(blocks) {
   for (const block of blocks) {
     const rendered = renderBlockText(block).trim();
     if (!rendered) continue;
-    if (block.kind === 'system') {
+    // Place ALL immutable static prefix blocks (system, tools, table_metadata, few-shots)
+    // in the `system` role message to maximize automatic KV prompt caching across steps & turns.
+    if (block.kind === 'system' || block.role === 'static') {
       systemTextParts.push(rendered);
     } else {
       userTextParts.push(rendered);
@@ -300,7 +305,7 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
       if (measured.estimatedTokens > limit && chunkBlock.items.length > 0) {
         chunkBlock.items = chunkBlock.items.map((c) => {
           const next = { ...c };
-          const maxLen = next.isReferencedDocument ? 1600 : 420;
+          const maxLen = next.isReferencedDocument ? 1000 : 380;
           if (typeof next.raw_text === 'string' && next.raw_text.length > maxLen) {
             next.raw_text = next.raw_text.slice(0, maxLen);
           } else if (typeof next.text === 'string' && next.text.length > maxLen) {
@@ -465,13 +470,48 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
     }
   }
 
+  // Stage 3b: Compact verbose workspace_rules bodies in reverse priority order while preserving titles & high-priority rules
+  if (measured.estimatedTokens > limit) {
+    const rulesBlock = workingBlocks.find((b) => b.kind === 'workspace_rules' && !b.protected);
+    if (rulesBlock && Array.isArray(rulesBlock.items) && rulesBlock.items.length > 0) {
+      for (const capChars of [650, 400, 240, 140]) {
+        if (measured.estimatedTokens <= limit) break;
+        rulesBlock.items = rulesBlock.items.map((r, idx) => {
+          if (!r || typeof r !== 'object') return r;
+          // Preserve priority-0/first rule slightly longer than lower-priority rules
+          const effectiveCap = idx === 0 && capChars >= 240 ? Math.min(850, capChars + 180) : capChars;
+          return { ...r, _maxChars: effectiveCap };
+        });
+        trimmed = true;
+        trimLog.push(`Compacted workspace_rules bodies to <=${capChars} chars`);
+        measured = measureBlocks(workingBlocks);
+      }
+    } else if (rulesBlock && typeof rulesBlock.content === 'string' && rulesBlock.content.length > 500) {
+      rulesBlock.content = `${rulesBlock.content.slice(0, 497)}...`;
+      trimmed = true;
+      trimLog.push('Compacted workspace_rules text block');
+      measured = measureBlocks(workingBlocks);
+    }
+  }
+
+  // Stage 3c: Compact working_set block if still over budget
+  if (measured.estimatedTokens > limit) {
+    const wsBlock = workingBlocks.find((b) => b.kind === 'working_set' && !b.protected);
+    if (wsBlock && typeof wsBlock.content === 'string' && wsBlock.content.length > 500) {
+      wsBlock.content = `${wsBlock.content.slice(0, 497)}...`;
+      trimmed = true;
+      trimLog.push('Compacted working_set block');
+      measured = measureBlocks(workingBlocks);
+    }
+  }
+
   // Final safeguard only on non-protected dynamic chunks/memory text if still marginally over
   if (measured.estimatedTokens > limit) {
     const chunkBlock = workingBlocks.find((b) => b.kind === 'rrf_chunks' && !b.protected);
     if (chunkBlock && Array.isArray(chunkBlock.items) && chunkBlock.items.length > 0) {
       chunkBlock.items = chunkBlock.items.map((c) => {
         const next = { ...c };
-        const capLen = next.isReferencedDocument ? 1000 : 180;
+        const capLen = next.isReferencedDocument ? 750 : 160;
         if (typeof next.raw_text === 'string' && next.raw_text.length > capLen) {
           next.raw_text = next.raw_text.slice(0, capLen);
         } else if (typeof next.text === 'string' && next.text.length > capLen) {
@@ -481,6 +521,23 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
       });
       trimmed = true;
       trimLog.push('Applied final excerpt cap on RRF chunks');
+      measured = measureBlocks(workingBlocks);
+    }
+  }
+
+  // Stage 4: Hard safety trim on sql_rows if still exceeding cap
+  if (measured.estimatedTokens > limit) {
+    const sqlBlock = workingBlocks.find((b) => b.kind === 'sql_rows' && !b.protected);
+    if (sqlBlock && Array.isArray(sqlBlock.items) && sqlBlock.items.length > 1) {
+      sqlBlock.items = sqlBlock.items.slice(-1);
+      trimmed = true;
+      trimLog.push('Hard-trimmed sql_rows to latest observation');
+      measured = measureBlocks(workingBlocks);
+    }
+    if (measured.estimatedTokens > limit && sqlBlock && Array.isArray(sqlBlock.items) && sqlBlock.items.length === 1) {
+      sqlBlock.items = sqlBlock.items.map((item) => compactSqlObservationItem(item, 1, true, priorityTokens));
+      trimmed = true;
+      trimLog.push('Hard-compacted latest sql_rows observation to <=1 row/table');
       measured = measureBlocks(workingBlocks);
     }
   }

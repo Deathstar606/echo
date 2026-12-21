@@ -1,9 +1,11 @@
 const { query } = require('../../../db');
 const { estimateTokens } = require('../llm/tokenBudgetService');
+const { extractCanonicalRowIdentifier } = require('./engineHelpers');
 
 const MAX_ROWS_PER_TABLE = 100;
 const MAX_SUMMARY_FIELDS = 6;
 const MAX_SUMMARY_VALUE_CHARS = 60;
+const MAX_RECENT_COMMITS = 10;
 const FALLBACK_WORKING_SET_STORE = new Map();
 
 function storeKey(workspaceId, sessionId) {
@@ -20,6 +22,7 @@ function createEmptyWorkingSet(selectedSources = { tables: [], document_ids: [] 
         ? selectedSources.document_ids
         : [],
     },
+    recent_committed_mutations: [],
   };
 }
 
@@ -82,6 +85,11 @@ function normalizeWorkingSetState(rawState) {
     };
   }
   base.links = Array.isArray(parsed?.links) ? parsed.links.slice(0, 200) : [];
+  base.recent_committed_mutations = Array.isArray(parsed?.recent_committed_mutations)
+    ? parsed.recent_committed_mutations
+        .filter((c) => c && typeof c === 'object' && c.table_name)
+        .slice(-MAX_RECENT_COMMITS)
+    : [];
   if (parsed?.selected_sources && typeof parsed.selected_sources === 'object') {
     base.selected_sources = {
       tables: Array.isArray(parsed.selected_sources.tables)
@@ -164,10 +172,23 @@ function dedupeLinks(links = []) {
 async function updateWorkingSet(
   workspaceId,
   sessionId,
-  { mode = 'merge', tables = {}, links = [], selectedSources = null } = {}
+  {
+    mode = 'merge',
+    tables = {},
+    links = [],
+    selectedSources = null,
+    recentCommittedMutations = null,
+  } = {}
 ) {
   const current = await loadWorkingSet(workspaceId, sessionId);
   const next = normalizeWorkingSetState(current);
+
+  if (Array.isArray(recentCommittedMutations) && recentCommittedMutations.length > 0) {
+    next.recent_committed_mutations = [
+      ...next.recent_committed_mutations,
+      ...recentCommittedMutations,
+    ].slice(-MAX_RECENT_COMMITS);
+  }
 
   if (selectedSources && typeof selectedSources === 'object') {
     next.selected_sources = {
@@ -267,7 +288,8 @@ async function updateWorkingSet(
 function formatWorkingSetForPrompt(workingSet, maxTokens = 400) {
   const ws = normalizeWorkingSetState(workingSet);
   const tableNames = Object.keys(ws.tables);
-  if (tableNames.length === 0) return '';
+  const hasCommits = Array.isArray(ws.recent_committed_mutations) && ws.recent_committed_mutations.length > 0;
+  if (tableNames.length === 0 && !hasCommits) return '';
 
   const lines = ['PINNED MULTI-TABLE WORKING SET:'];
   for (const tbl of tableNames) {
@@ -299,6 +321,16 @@ function formatWorkingSetForPrompt(workingSet, maxTokens = 400) {
       .map((l) => `${l.from_table}:${l.from_id}->${l.to_table}:${l.to_id}`)
       .join('; ');
     lines.push(`- Links (${ws.links.length}): ${linkStr}`);
+  }
+  if (Array.isArray(ws.recent_committed_mutations) && ws.recent_committed_mutations.length > 0) {
+    const commitStr = ws.recent_committed_mutations
+      .slice(-5)
+      .map((c) => {
+        const ids = Array.isArray(c.row_ids) ? c.row_ids.slice(0, 8).join(', ') : '';
+        return `${c.table_name}(${c.operation}: [${ids}]${c.summary ? ` ${c.summary}` : ''})`;
+      })
+      .join('; ');
+    lines.push(`- Recent Committed Mutations: ${commitStr}`);
   }
 
   let output = lines.join('\n');
@@ -350,17 +382,10 @@ function validateMutationsAgainstWorkingSet(
 
     const tbl = String(m?.table_name || '').trim();
     const wsTable = tbl ? ws.tables[tbl] : null;
-    const rawIdent = m?.row_identifier;
-    const rowId =
-      rawIdent && typeof rawIdent === 'object'
-        ? String(
-            rawIdent[wsTable?.primary_key_column || 'id'] ??
-              rawIdent.id ??
-              rawIdent.row_identifier ??
-              Object.values(rawIdent).find((v) => v !== null && v !== undefined && String(v).trim() !== '') ??
-              ''
-          ).trim()
-        : String(rawIdent ?? '').trim();
+    const rowId = extractCanonicalRowIdentifier(
+      m?.row_identifier,
+      wsTable?.primary_key_column || 'id'
+    );
     if (!tbl || !rowId) continue;
 
     if (!wsTable) continue;
