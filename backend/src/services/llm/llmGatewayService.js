@@ -181,6 +181,7 @@ async function executeCandidateCall(candidate, params) {
       userPrompt: params.userPrompt,
       expectJson: params.expectJson,
       jsonSchema: params.jsonSchema,
+      schemaHint: params.schemaHint || null,
       temperature: params.temperature,
       maxTokens: effectiveMaxTokens,
       timeoutMs: effectiveTimeoutMs,
@@ -557,36 +558,43 @@ async function invokeLLM({
     }
   }
 
-  // Retry reasoning/primary transient timeout / 5xx candidates ONCE with 38s timeout BEFORE downgrading to tiny fast models
+  // Retry reasoning/primary transient timeout / 5xx candidates up to 2 times with 38s timeout BEFORE downgrading to tiny fast models
   const retriedTimeoutKeys = new Set();
   if (!adapterOverrides && transientTimeoutCandidates.length > 0) {
     transientTimeoutCandidates.sort((a, b) => a.priority - b.priority);
-    const chosen = transientTimeoutCandidates[0];
-    retriedTimeoutKeys.add(chosen.candidate.key);
-    const extendedTimeoutMs = Math.max(Number(timeoutMs) || 0, 38000);
-    console.warn(
-      `[LLMGateway][TimeoutRetry#1] op=${operationName} retrying ${chosen.candidate.key} with ${extendedTimeoutMs}ms timeout`
-    );
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    try {
-      const retryResult = await tryExecuteAndRecord(
-        chosen.candidate,
-        orderedCandidates.length + 1,
-        extendedTimeoutMs
+    const maxTimeoutHops = 2;
+    for (let tHop = 0; tHop < maxTimeoutHops; tHop += 1) {
+      const chosen = transientTimeoutCandidates[tHop % transientTimeoutCandidates.length];
+      retriedTimeoutKeys.add(chosen.candidate.key);
+      const extendedTimeoutMs = Math.max(Number(timeoutMs) || 0, 38000);
+      const backoffMs = tHop === 0 ? 2000 : 4000;
+      console.warn(
+        `[LLMGateway][TimeoutRetry#${tHop + 1}] op=${operationName} retrying ${chosen.candidate.key} after ${backoffMs}ms with ${extendedTimeoutMs}ms timeout`
       );
-      return {
-        ...retryResult,
-        fallbackUsed: true,
-        ...(chosen.tierDowngraded ? { tierDowngraded: true } : {}),
-      };
-    } catch (timeoutRetryErr) {
-      lastError = timeoutRetryErr;
-      recordCandidateFailure(chosen.candidate.key, timeoutRetryErr);
-      attemptedCandidates.push({
-        key: `${chosen.candidate.key}:timeoutRetry1`,
-        status: 'failed',
-        reason: String(timeoutRetryErr?.message || 'timeout retry failed').slice(0, 180),
-      });
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      try {
+        const retryResult = await tryExecuteAndRecord(
+          chosen.candidate,
+          orderedCandidates.length + tHop + 1,
+          extendedTimeoutMs
+        );
+        return {
+          ...retryResult,
+          fallbackUsed: true,
+          ...(chosen.tierDowngraded ? { tierDowngraded: true } : {}),
+        };
+      } catch (timeoutRetryErr) {
+        lastError = timeoutRetryErr;
+        recordCandidateFailure(chosen.candidate.key, timeoutRetryErr);
+        attemptedCandidates.push({
+          key: `${chosen.candidate.key}:timeoutRetry${tHop + 1}`,
+          status: 'failed',
+          reason: String(timeoutRetryErr?.message || 'timeout retry failed').slice(0, 180),
+        });
+        if (!isTransientTimeoutOr5xx(timeoutRetryErr) && transientTimeoutCandidates.length === 1) {
+          break;
+        }
+      }
     }
   }
 

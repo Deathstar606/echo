@@ -374,6 +374,7 @@ async function compileActionPreview({
       if (Object.keys(updates).length === 0) {
         throw new AppError(`Update mutation on "${tableName}:${rowIdent}" has no column updates.`, 400);
       }
+      let hasEffectiveChange = false;
       for (const [col, rawVal] of Object.entries(updates)) {
         if (SYSTEM_COLUMNS.has(col.toLowerCase())) continue;
         if (!colInfoMap.has(col)) {
@@ -388,8 +389,15 @@ async function compileActionPreview({
           unwrappedVal === null ? null : coerceValueForColumn(colDef, col, unwrappedVal);
         const currentSer = serializePreviewValue(liveRow[col]);
         const proposedSer = serializePreviewValue(coercedVal);
+        if (String(currentSer ?? '') !== String(proposedSer ?? '')) {
+          hasEffectiveChange = true;
+        }
         afterPreview[col] = proposedSer;
         changes[col] = { current: currentSer, proposed: proposedSer };
+      }
+      if (!hasEffectiveChange) {
+        // Skip no-op updates (re-writing identical existing values)
+        continue;
       }
     }
 
@@ -495,14 +503,19 @@ async function compileActionPreview({
     }
   }
 
-  // Post-filter empty-plan guard: NEVER emit an empty PREVIEW_READY after validation/dedupe/email filtering
+  // Post-filter empty-plan guard: NEVER emit an empty PREVIEW_READY after validation/dedupe/no-op/email filtering
   if (mutationsPreview.length === 0 && emailsPreview.length === 0) {
     const droppedEmails = (Array.isArray(emails) ? emails.length : 0) - emailsPreview.length;
+    const onlyNoOpUpdates =
+      cleanMutations.length > 0 &&
+      cleanMutations.every((m) => String(m?.operation || 'update').toLowerCase() === 'update');
     const err = new AppError(
-      `Compiled action plan is empty after validating mutations and deliverable emails (input mutations=${cleanMutations.length}, skipped/invalid emails=${droppedEmails}). Provide valid mutations or deliverable recipient emails, or respond in plain text explaining why 0 records qualified.`,
+      onlyNoOpUpdates
+        ? `All ${cleanMutations.length} staged update(s) were no-ops (proposed values already match live database rows). Query for the actual pending/unprocessed rows and stage real changes.`
+        : `Compiled action plan is empty after validating mutations and deliverable emails (input mutations=${cleanMutations.length}, skipped/invalid emails=${droppedEmails}). Provide valid mutations or deliverable recipient emails, or respond in plain text explaining why 0 records qualified.`,
       400
     );
-    err.code = 'EMPTY_COMPILED_PLAN';
+    err.code = onlyNoOpUpdates ? 'NOOP_UPDATE_REJECTED' : 'EMPTY_COMPILED_PLAN';
     throw err;
   }
 

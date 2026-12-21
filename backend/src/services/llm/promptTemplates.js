@@ -41,7 +41,26 @@ function formatSerializedTables(tables = [], targetTableNames = []) {
   for (let idx = 0; idx < tableList.length; idx += 1) {
     const t = tableList[idx];
     if (t && t.columns && !t.schema) {
-      lines.push(JSON.stringify(t));
+      const exLimit = tableList.length >= 4 ? 3 : 6;
+      const colSpecs = (Array.isArray(t.columns) ? t.columns : []).map((c) => {
+        const flags = [c.type || 'str'];
+        if (c.role) flags.push(c.role);
+        let suffix = '';
+        if (Array.isArray(c.ex) && c.ex.length > 0) {
+          suffix = `,ex:${c.ex.slice(0, exLimit).join('|')}`;
+        } else if (Array.isArray(c.range) && c.range.length === 2) {
+          suffix = `,range:${c.range[0]}..${c.range[1]}`;
+        }
+        return `${c.name}(${flags.join(',')}${suffix})`;
+      });
+      const metaBits = [
+        t.row_count !== undefined ? `rows=${t.row_count}` : '',
+        t.pk ? `pk=${t.pk}` : '',
+        t.email_column ? `email=${t.email_column}` : '',
+      ].filter(Boolean);
+      lines.push(
+        `TABLE ${t.table || 'table'} (${metaBits.join(', ')})\n  cols: ${colSpecs.join(' ; ')}`
+      );
       continue;
     }
     const tNameLower = String(t?.tableName || t?.table || '').trim().toLowerCase();
@@ -195,6 +214,17 @@ function formatSqlObservationItems(observations = []) {
         if (r.cross_table_evaluation) {
           resultLines.push(`CROSS_TABLE_EVAL: ${JSON.stringify(r.cross_table_evaluation)}`);
         }
+      } else if (r.tool_name === 'run_sql_query' && r.ok !== false && Array.isArray(r.rows)) {
+        const tblLabel = Array.isArray(r.tables_used) && r.tables_used.length > 0
+          ? r.tables_used.join('+')
+          : 'query_result';
+        resultLines.push(
+          formatRowsAsPipeTable(tblLabel, r.rows, r.row_count, r.truncated_rows || 0)
+        );
+        if (r.guard) resultLines.push(`GUARD: ${r.guard}`);
+        if (r.message) resultLines.push(`NOTE: ${r.message}`);
+        if (r.missing_pk_warning) resultLines.push(`WARNING: ${r.missing_pk_warning}`);
+        if (r.zero_row_join_hint) resultLines.push(`ZERO_ROW_JOIN_HINT: ${JSON.stringify(r.zero_row_join_hint)}`);
       } else {
         resultLines.push(JSON.stringify(r));
       }

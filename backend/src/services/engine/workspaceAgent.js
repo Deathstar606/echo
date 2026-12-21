@@ -449,10 +449,11 @@ function buildCandidateJoinHints(tables = []) {
 
 function buildTableSamplesBlock(tables = []) {
   if (!Array.isArray(tables) || tables.length === 0 || tables.length > 6) return '';
+  const sampleLimit = tables.length >= 4 ? 1 : 2;
   const lines = [];
   for (const t of tables) {
     if (!t?.table_name || !Array.isArray(t.sample_rows) || t.sample_rows.length === 0) continue;
-    const samples = t.sample_rows.slice(0, 2).map(compactSampleRow);
+    const samples = t.sample_rows.slice(0, sampleLimit).map(compactSampleRow);
     lines.push(`${t.table_name}: ${JSON.stringify(samples)}`);
   }
   return lines.length > 0 ? `TABLE SAMPLE ROWS:\n${lines.join('\n')}` : '';
@@ -663,7 +664,7 @@ async function runWorkspaceAgent({
   }
   const observedCitations = [];
   const stepObservations = [];
-  const executedSqlSet = new Set();
+  const executedSqlCache = new Map();
   let unselectedHint = null;
   let stepsExecuted = 0;
   let dynamicRulesMode = gate.rulesMode;
@@ -711,13 +712,13 @@ async function runWorkspaceAgent({
         ? 'EMAIL-ONLY REQUEST: Draft emails ONLY (mutations MUST be []). If RECENT COMMITTED MUTATIONS is listed in the working set, query PostgreSQL strictly for those exact row_ids and read their real email column — NEVER invent email addresses or include unrelated rows. If 0 rows were mutated/eligible, reply honestly via final_answer.'
         : '',
       gate.actionSubtype === 'mutate_only'
-        ? 'MUTATION-ONLY REQUEST: Stage table mutations ONLY (emails MUST be [] unless an active workspace rule mandates email notifications). Verify ALL math with SQL and include mutations for EVERY affected table (e.g., both order/request row updates AND inventory/stock/hours/equipment deductions).'
+        ? 'MUTATION-ONLY REQUEST: Stage table mutations ONLY (emails MUST be [] unless an active workspace rule mandates email notifications). Verify ALL math with SQL. MULTI-TABLE COMPLETENESS: When the request requires updating records across >=2 tables (e.g., both request/order/work-order status AND capacity/inventory/resource counters), include mutations for EVERY affected table in one stage_action_plan call.'
         : '',
       gate.prefersClarification
         ? 'CLARIFICATION DIRECTIVE: Surface policy conflicts/options BEFORE staging writes. Call request_clarification (never reply in plain prose or stage writes prematurely).'
         : '',
       allowActionTools
-        ? 'ACTION MODE RULE: Never summarize mutations, emails, or policy conflicts in plain prose final_answer. Finish via stage_action_plan (bare scalar row_identifier; final scalar values for numeric columns) or request_clarification.'
+        ? 'ACTION MODE RULE: Never summarize mutations, emails, or policy conflicts in plain prose final_answer. Finish via stage_action_plan (bare scalar row_identifier; final scalar values for numeric columns) or request_clarification. POLICY-MANDATED PAUSE: If any active Workspace Rule mandates pausing for manager/user approval, decision options (e.g., Option A/B), or clarification before closing/billing/applying conflicting records, you MUST invoke request_clarification (NOT stage_action_plan) presenting those exact options. SQL-FIRST MATH: Always compute exact post-action values in PostgreSQL SELECT (e.g., stock - qty AS new_stock, ROUND(limit * 1.25, 2) AS new_limit) and copy those exact SQL results into stage_action_plan — NEVER do mental math. Verify EVERY qualifying row in SQL and include ALL of them.'
         : '',
       resolutionContextNote ? `SOCRATIC TURN 2 RESOLUTION:\n${resolutionContextNote}` : '',
     ].filter(Boolean);
@@ -748,7 +749,7 @@ async function runWorkspaceAgent({
       zodSchema: AgentStepSchema,
       modelTier: 'reasoning',
       stage: `engine_step_${step}`,
-      maxInputTokens: 3850,
+      maxInputTokens: 3650,
     });
 
     const parsed = stepRes.data;
@@ -862,14 +863,18 @@ async function runWorkspaceAgent({
           if (tc.tool_name === 'run_sql_query') {
             try {
               const normSql = String(args.sql || '').replace(/\s+/g, ' ').trim().toLowerCase();
-              if (normSql && executedSqlSet.has(normSql)) {
+              if (normSql && executedSqlCache.has(normSql)) {
+                const cached = executedSqlCache.get(normSql);
                 return {
                   tool_name: 'run_sql_query',
                   ok: true,
                   guard: 'DUPLICATE_SQL_ALREADY_OBSERVED',
+                  tables_used: cached.tables_used,
+                  row_count: cached.row_count,
+                  rows: cached.rows,
                   message: allowActionTools
-                    ? 'You ALREADY ran this exact SQL and received its rows above. Do NOT re-run it; call stage_action_plan or request_clarification NOW.'
-                    : 'You ALREADY ran this exact SQL and received its rows above. Do NOT re-run it; emit final_answer NOW summarizing the retrieved rows.',
+                    ? 'You ALREADY ran this exact SQL (rows attached below). Do NOT re-run it; call stage_action_plan or request_clarification NOW.'
+                    : 'You ALREADY ran this exact SQL (rows attached below). Do NOT re-run it; emit final_answer NOW summarizing the retrieved rows.',
                 };
               }
               const sqlRes = await executeSafeReadSql({
@@ -908,7 +913,11 @@ async function runWorkspaceAgent({
               }
 
               if (normSql && sqlRes.ok && sqlRes.rowCount > 0) {
-                executedSqlSet.add(normSql);
+                executedSqlCache.set(normSql, {
+                  tables_used: sqlRes.tablesUsed,
+                  row_count: sqlRes.rowCount,
+                  rows: sqlRes.rows.slice(0, 25),
+                });
               }
               for (const tbl of sqlRes.tablesUsed) {
                 observedRowsByTable[tbl] = sqlRes.rows;
@@ -1236,6 +1245,34 @@ async function runWorkspaceAgent({
             continue;
           }
           break;
+        }
+
+        // Guard 4: Require live SQL observation before numeric updates on an unqueried table
+        if (step < effectiveMaxSteps) {
+          const unverifiedNumericMut = plannedMutations.find((m) => {
+            if (!m || String(m.operation || '').toLowerCase() !== 'update') return false;
+            const tbl = String(m.table_name || '').trim();
+            if (!tbl) return false;
+            const hasObserved =
+              Array.isArray(observedRowsByTable[tbl]) && observedRowsByTable[tbl].length > 0;
+            if (hasObserved) return false;
+            const upd = m.updates && typeof m.updates === 'object' ? m.updates : {};
+            return Object.values(upd).some(
+              (v) => typeof v === 'number' || (typeof v === 'string' && /^-?\d+(?:\.\d+)?$/.test(v.trim()))
+            );
+          });
+          if (unverifiedNumericMut) {
+            const targetTbl = String(unverifiedNumericMut.table_name).trim();
+            stepObservations.push({
+              step,
+              results: [{
+                guard: 'VERIFY_LIVE_ROWS_BEFORE_MUTATING',
+                table_name: targetTbl,
+                message: `You have not queried live rows from "${targetTbl}" yet. Run a single run_sql_query SELECT computing exact current and post-action values (filtering by all active rules) BEFORE calling stage_action_plan.`,
+              }],
+            });
+            continue;
+          }
         }
 
         const rawCits =

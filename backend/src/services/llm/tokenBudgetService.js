@@ -12,7 +12,7 @@ const PROSE_FIELD_PATTERN =
   /^(?:description|notes?|comments?|summary|details|bio|product_url|image_url|images|url|body|full_text|raw_text|enriched_text)$/i;
 
 const KEY_OR_CORE_FIELD_PATTERN =
-  /(?:^id$|_id$|_key$|_code$|sku|email|status|state|tier|category|type|flag|active|eligible|date|time|created|updated|stock|qty|quantity|amount|price|total|balance|credit|limit|buffer|reserve|beds|count|score|rate|name|title|unit)/i;
+  /(?:^id$|_id$|_key$|_code$|sku|email|contact|requester|recipient|patient|customer|client|account|vendor|supplier|staff|tech|nurse|unit|bed|batch|order|invoice|product|item|hours|cost|phone|status|state|tier|category|type|flag|active|eligible|date|time|created|updated|stock|qty|quantity|amount|price|total|balance|credit|limit|buffer|reserve|beds|count|score|rate|name|title)/i;
 
 /**
  * Deterministic pre-flight token estimator.
@@ -399,8 +399,6 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
             { cap: 24, strip: true, shrinkChunksFirst: false },
             { cap: 16, strip: true, shrinkChunksFirst: false },
             { cap: 10, strip: true, shrinkChunksFirst: false },
-            { cap: 6, strip: true, shrinkChunksFirst: false },
-            { cap: 4, strip: true, shrinkChunksFirst: false },
           ];
           let chunksShrunk = false;
           for (const { cap, strip, shrinkChunksFirst } of caps) {
@@ -416,32 +414,6 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
               );
               trimmed = true;
               trimLog.push(`Capped SQL rows fairly (budget=${cap ?? 'unbounded'}) keeping priority matches`);
-              measured = measureBlocks(workingBlocks);
-            }
-          }
-
-          while (measured.estimatedTokens > limit && sqlBlock.items.length > 1) {
-            sqlBlock.items.shift();
-            trimLog.push('Dropped oldest observation entry from sql_rows');
-            trimmed = true;
-            measured = measureBlocks(workingBlocks);
-          }
-
-          if (measured.estimatedTokens > limit && sqlBlock.items.length === 1) {
-            // Drop up to <=3 priority rows per table structurally before ever slicing text
-            sqlBlock.items = sqlBlock.items.map((item) =>
-              compactSqlObservationItem(item, 3, true, priorityTokens)
-            );
-            trimmed = true;
-            trimLog.push('Applied compact multi-table <=3 row summary per table');
-            measured = measureBlocks(workingBlocks);
-
-            if (measured.estimatedTokens > limit) {
-              sqlBlock.items = sqlBlock.items.map((item) =>
-                compactSqlObservationItem(item, 2, true, priorityTokens)
-              );
-              trimmed = true;
-              trimLog.push('Applied strict <=2 row summary per table');
               measured = measureBlocks(workingBlocks);
             }
           }
@@ -509,6 +481,79 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
     }
   }
 
+  // Stage 3d: Drop older SQL observation items & tighten below 10 rows ONLY after rules & working_set
+  // are compacted. NEVER drop the last item containing real SQL rows when a later item is guard/error-only!
+  if (measured.estimatedTokens > limit) {
+    const sqlBlock = workingBlocks.find((b) => b.kind === 'sql_rows' && !b.protected);
+    if (sqlBlock && Array.isArray(sqlBlock.items) && sqlBlock.items.length > 0) {
+      const hasRealSqlData = (it) => {
+        const results = Array.isArray(it?.results) ? it.results : [];
+        return results.some(
+          (r) =>
+            r &&
+            r.ok === true &&
+            (r.tool_name === 'query_tables_with_lookup' ||
+              (Array.isArray(r.rows) && r.rows.length > 0) ||
+              r.cross_table_evaluation)
+        );
+      };
+      const pruneOldestSqlSafely = () => {
+        let lastDataIdx = -1;
+        for (let i = sqlBlock.items.length - 1; i >= 0; i -= 1) {
+          if (hasRealSqlData(sqlBlock.items[i])) {
+            lastDataIdx = i;
+            break;
+          }
+        }
+        const latestIsGuardOrError = lastDataIdx >= 0 && lastDataIdx < sqlBlock.items.length - 1;
+        while (measured.estimatedTokens > limit && sqlBlock.items.length > (latestIsGuardOrError ? 2 : 1)) {
+          const dropIdx = sqlBlock.items.findIndex((it, idx) => idx < sqlBlock.items.length - 1 && !hasRealSqlData(it));
+          if (dropIdx >= 0) {
+            sqlBlock.items.splice(dropIdx, 1);
+            trimLog.push('Dropped older non-SQL/guard observation entry from sql_rows');
+          } else if (lastDataIdx > 0) {
+            sqlBlock.items.splice(0, 1);
+            lastDataIdx -= 1;
+            trimLog.push('Dropped oldest SQL observation entry from sql_rows');
+          } else {
+            break;
+          }
+          trimmed = true;
+          measured = measureBlocks(workingBlocks);
+        }
+      };
+
+      pruneOldestSqlSafely();
+      for (const lowCap of [6, 4]) {
+        if (measured.estimatedTokens <= limit) break;
+        sqlBlock.items = sqlBlock.items.map((item) =>
+          compactSqlObservationItem(item, lowCap, true, priorityTokens)
+        );
+        trimmed = true;
+        trimLog.push(`Capped SQL rows fairly (budget=${lowCap}) keeping priority matches`);
+        measured = measureBlocks(workingBlocks);
+      }
+
+      if (measured.estimatedTokens > limit && sqlBlock.items.length === 1) {
+        sqlBlock.items = sqlBlock.items.map((item) =>
+          compactSqlObservationItem(item, 3, true, priorityTokens)
+        );
+        trimmed = true;
+        trimLog.push('Applied compact multi-table <=3 row summary per table');
+        measured = measureBlocks(workingBlocks);
+
+        if (measured.estimatedTokens > limit) {
+          sqlBlock.items = sqlBlock.items.map((item) =>
+            compactSqlObservationItem(item, 2, true, priorityTokens)
+          );
+          trimmed = true;
+          trimLog.push('Applied strict <=2 row summary per table');
+          measured = measureBlocks(workingBlocks);
+        }
+      }
+    }
+  }
+
   // Final safeguard only on non-protected dynamic chunks/memory text if still marginally over
   if (measured.estimatedTokens > limit) {
     const chunkBlock = workingBlocks.find((b) => b.kind === 'rrf_chunks' && !b.protected);
@@ -529,19 +574,60 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
     }
   }
 
-  // Stage 4: Hard safety trim on sql_rows if still exceeding cap
+  // Stage 4: Hard safety trim on sql_rows AND referenced document chunks if still exceeding cap
+  if (measured.estimatedTokens > limit) {
+    const chunkBlock = workingBlocks.find((b) => b.kind === 'rrf_chunks' && !b.protected);
+    if (chunkBlock && Array.isArray(chunkBlock.items) && chunkBlock.items.length > 0) {
+      for (const maxLen of [650, 450, 300]) {
+        if (measured.estimatedTokens <= limit) break;
+        chunkBlock.items = chunkBlock.items.map((c) => {
+          const next = { ...c };
+          if (typeof next.raw_text === 'string' && next.raw_text.length > maxLen) {
+            next.raw_text = next.raw_text.slice(0, maxLen);
+          } else if (typeof next.text === 'string' && next.text.length > maxLen) {
+            next.text = next.text.slice(0, maxLen);
+          }
+          return next;
+        });
+        trimmed = true;
+        trimLog.push(`Hard-compacted rrf_chunks (incl. referenced docs) to <=${maxLen} chars`);
+        measured = measureBlocks(workingBlocks);
+      }
+      while (measured.estimatedTokens > limit && chunkBlock.items.length > 4) {
+        chunkBlock.items.shift();
+        trimmed = true;
+        trimLog.push('Hard-dropped excess lowest-priority chunk above 4 to satisfy budget ceiling');
+        measured = measureBlocks(workingBlocks);
+      }
+    }
+  }
   if (measured.estimatedTokens > limit) {
     const sqlBlock = workingBlocks.find((b) => b.kind === 'sql_rows' && !b.protected);
     if (sqlBlock && Array.isArray(sqlBlock.items) && sqlBlock.items.length > 1) {
-      sqlBlock.items = sqlBlock.items.slice(-1);
+      const hasRealRows = (it) =>
+        Array.isArray(it?.results) &&
+        it.results.some((r) => r?.ok === true && Array.isArray(r.rows) && r.rows.length > 0);
+      let lastSqlIdx = -1;
+      for (let i = sqlBlock.items.length - 1; i >= 0; i -= 1) {
+        if (hasRealRows(sqlBlock.items[i])) {
+          lastSqlIdx = i;
+          break;
+        }
+      }
+      if (lastSqlIdx >= 0 && lastSqlIdx < sqlBlock.items.length - 1) {
+        sqlBlock.items = [sqlBlock.items[lastSqlIdx], sqlBlock.items[sqlBlock.items.length - 1]];
+        trimLog.push('Hard-trimmed sql_rows to latest real SQL data + latest guard/error');
+      } else {
+        sqlBlock.items = sqlBlock.items.slice(-1);
+        trimLog.push('Hard-trimmed sql_rows to latest observation');
+      }
       trimmed = true;
-      trimLog.push('Hard-trimmed sql_rows to latest observation');
       measured = measureBlocks(workingBlocks);
     }
-    if (measured.estimatedTokens > limit && sqlBlock && Array.isArray(sqlBlock.items) && sqlBlock.items.length === 1) {
-      sqlBlock.items = sqlBlock.items.map((item) => compactSqlObservationItem(item, 1, true, priorityTokens));
+    if (measured.estimatedTokens > limit && sqlBlock && Array.isArray(sqlBlock.items) && sqlBlock.items.length > 0) {
+      sqlBlock.items = sqlBlock.items.map((item) => compactSqlObservationItem(item, 2, true, priorityTokens));
       trimmed = true;
-      trimLog.push('Hard-compacted latest sql_rows observation to <=1 row/table');
+      trimLog.push('Hard-compacted sql_rows observation to <=2 rows/table');
       measured = measureBlocks(workingBlocks);
     }
   }

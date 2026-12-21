@@ -10,16 +10,43 @@ const {
 } = require('../rules/workspaceRulesService');
 const { formatWorkingSetForPrompt } = require('./workingSetStore');
 
-const IntentGateSchema = z.object({
-  mode: z.enum(['READ_ONLY', 'ACTION']),
-  action_subtype: z.enum(['none', 'mutate_only', 'email_only', 'mutate_and_email']).default('none'),
-  requires_document_intake: z.boolean().default(false),
-  prefers_clarification: z.boolean().default(false),
-  expanded_queries: z.array(z.string().min(1)).min(1).max(3),
-  explicitly_requests_email: z.boolean().default(false),
-  explicit_rule_references: z.array(z.string()).default([]),
-  mentions_unselected_source: z.string().nullable().optional(),
-});
+function normalizeIntentGatePayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    out[String(k || '').trim().toLowerCase()] = v;
+  }
+  const rawMode =
+    out.mode ?? out.classification ?? out.intent_type ?? out.intent_class ?? out.intent;
+  if (typeof rawMode === 'string') {
+    const normMode = rawMode.trim().toUpperCase().replace(/-/g, '_');
+    if (normMode === 'READ_ONLY' || normMode === 'READONLY' || normMode === 'READ') {
+      out.mode = 'READ_ONLY';
+    } else if (normMode === 'ACTION') {
+      out.mode = 'ACTION';
+    } else {
+      out.mode = normMode;
+    }
+  }
+  if (typeof out.action_subtype === 'string') {
+    out.action_subtype = out.action_subtype.trim().toLowerCase();
+  }
+  return out;
+}
+
+const IntentGateSchema = z.preprocess(
+  normalizeIntentGatePayload,
+  z.object({
+    mode: z.enum(['READ_ONLY', 'ACTION']),
+    action_subtype: z.enum(['none', 'mutate_only', 'email_only', 'mutate_and_email']).default('none'),
+    requires_document_intake: z.boolean().default(false),
+    prefers_clarification: z.boolean().default(false),
+    expanded_queries: z.array(z.string().min(1)).min(1).max(3),
+    explicitly_requests_email: z.boolean().default(false),
+    explicit_rule_references: z.array(z.string()).default([]),
+    mentions_unselected_source: z.string().nullable().optional(),
+  })
+);
 
 const GOVERNANCE_ACTION_RE =
   /\b(?:allocate|update|modify|mutate|process|fulfill|deduct|hold|approve|cancel|import|sync|draft\s+email|send\s+email|policy\s+conflict|conflict|option\s*[ab12]|override\s+(?:the\s+)?(?:buffer|rule|policy)|stage\s+changes)\b/i;
@@ -209,17 +236,17 @@ async function runIntentGate({
   // 3. Fast-Tier Read vs Action Classification + Query Expansion
   const systemPrompt = [
     'You are an intent classifier and query expander for a workspace operations assistant.',
-    'Classify the request strictly as:',
-    '- READ_ONLY: answering questions, checking/filtering/joining data, cross-checking documents, or inspecting rules WITHOUT modifying table rows, drafting/sending emails, or resolving policy conflicts before action.',
-    '- ACTION: creating, updating, deleting table rows, importing/syncing document rows into a table, drafting/sending emails, OR evaluating policy conflicts/options prior to applying mutations (including requests saying "do not stage changes yet — clarify first").',
-    'Set action_subtype: "none" for READ_ONLY, "email_only" when ONLY drafting/sending emails without table mutations, "mutate_only" when modifying tables without emailing, or "mutate_and_email" when both.',
-    'Set requires_document_intake=true when the user asks to import/add/insert/sync records FROM selected document(s)/manifest(s) into a table.',
-    'Set prefers_clarification=true when the user asks to surface conflicts/options or pause for clarification before staging mutations.',
-    'Output 1-3 concise expanded_queries translating vague wording into domain/table/policy terms.',
-    'Set explicitly_requests_email=true ONLY when the user explicitly asks to draft, notify, message, or send emails.',
-    'List any explicit rule/policy mentions in explicit_rule_references (e.g., ["buffer rule"]).',
-    'If the user explicitly asks for a table/document listed under UNSELECTED SOURCES, set mentions_unselected_source to that exact name.',
-    'Return strict JSON only.',
+    'Classify the request strictly into the JSON field "mode":',
+    '- "READ_ONLY": answering questions, checking/filtering/joining data, cross-checking documents, or inspecting rules WITHOUT modifying table rows, drafting/sending emails, or resolving policy conflicts before action.',
+    '- "ACTION": creating, updating, deleting table rows, importing/syncing document rows into a table, drafting/sending emails, OR evaluating policy conflicts/options prior to applying mutations (including requests saying "do not stage changes yet — clarify first").',
+    'Set "action_subtype": "none" for READ_ONLY, "email_only" when ONLY drafting/sending emails without table mutations, "mutate_only" when modifying tables without emailing, or "mutate_and_email" when both.',
+    'Set "requires_document_intake": true when the user asks to import/add/insert/sync records FROM selected document(s)/manifest(s) into a table.',
+    'Set "prefers_clarification": true when the user asks to surface conflicts/options or pause for clarification before staging mutations.',
+    'Output 1-3 concise "expanded_queries" translating vague wording into domain/table/policy terms.',
+    'Set "explicitly_requests_email": true ONLY when the user explicitly asks to draft, notify, message, or send emails.',
+    'List any explicit rule/policy mentions in "explicit_rule_references" (e.g., ["buffer rule"]).',
+    'If the user explicitly asks for a table/document listed under UNSELECTED SOURCES, set "mentions_unselected_source" to that exact name.',
+    'Return strict JSON only with exact keys: mode, action_subtype, requires_document_intake, prefers_clarification, expanded_queries, explicitly_requests_email, explicit_rule_references, mentions_unselected_source.',
   ].join('\n');
 
   const userPrompt = [

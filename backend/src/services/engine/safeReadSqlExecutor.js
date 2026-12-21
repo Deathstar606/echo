@@ -203,6 +203,99 @@ function enforceRowLimit(sqlText, rootAst, maxRows) {
   return `${sqlText}\nLIMIT ${safeMax}`;
 }
 
+/**
+ * Dynamically wraps unquoted mixed-case PostgreSQL column identifiers (e.g., `Batch_Code`,
+ * `Order_ID`) in double quotes while skipping string literals, already-quoted identifiers,
+ * and SQL comments. 100% schema-driven via `information_schema` / metadata.
+ */
+function autoQuoteMixedCaseColumns(sqlText, mixedCaseMap) {
+  if (!sqlText || !mixedCaseMap || mixedCaseMap.size === 0) return sqlText;
+  let out = '';
+  let i = 0;
+  const len = sqlText.length;
+
+  while (i < len) {
+    const ch = sqlText[i];
+    const next = sqlText[i + 1];
+
+    // Single-quoted string literal (respect escaped '')
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < len) {
+        if (sqlText[j] === "'" && sqlText[j + 1] === "'") {
+          j += 2;
+          continue;
+        }
+        if (sqlText[j] === "'") {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += sqlText.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Already double-quoted identifier
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < len) {
+        if (sqlText[j] === '"' && sqlText[j + 1] === '"') {
+          j += 2;
+          continue;
+        }
+        if (sqlText[j] === '"') {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += sqlText.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Line comment --
+    if (ch === '-' && next === '-') {
+      const nl = sqlText.indexOf('\n', i + 2);
+      const end = nl === -1 ? len : nl + 1;
+      out += sqlText.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // Block comment /* ... */
+    if (ch === '/' && next === '*') {
+      const close = sqlText.indexOf('*/', i + 2);
+      const end = close === -1 ? len : close + 2;
+      out += sqlText.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // Identifier token
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_$]/.test(sqlText[j])) j += 1;
+      const ident = sqlText.slice(i, j);
+      const exact = mixedCaseMap.get(ident.toLowerCase());
+      // Do not rewrite SQL function calls (followed by '(')
+      let k = j;
+      while (k < len && /\s/.test(sqlText[k])) k += 1;
+      const isFunctionCall = sqlText[k] === '(';
+      out += exact && !isFunctionCall ? `"${exact}"` : ident;
+      i = j;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 function wrapSqlWithTenantCtes(cleanedSql, rootAst, canonicalTables, tenantPredicatesByTable, maxRows) {
   const limitedSql = enforceRowLimit(cleanedSql, rootAst, maxRows);
   if (canonicalTables.length === 0) return limitedSql;
@@ -369,14 +462,42 @@ async function executeSafeReadSql({
     rows = await withReadOnlyTransaction(
       async (client) => {
         const tenantPredicates = new Map();
+        const mixedCaseMap = new Map();
         for (const tbl of canonicalTables) {
           const { predicate, schema } = await resolveTenantPredicate(client, tbl, businessId);
           tenantPredicates.set(tbl, predicate);
           if (schema) schemasByTable.set(tbl, schema);
+          for (const colName of Object.keys(schema?.columns || {})) {
+            if (/[A-Z]/.test(colName)) {
+              mixedCaseMap.set(colName.toLowerCase(), colName);
+            }
+          }
+        }
+        // Also populate mixed-case columns directly from tableMetadataList / information_schema if missing
+        for (const meta of Array.isArray(tableMetadataList) ? tableMetadataList : []) {
+          if (!canonicalTables.includes(meta?.table_name)) continue;
+          for (const c of Array.isArray(meta?.columns_profile) ? meta.columns_profile : []) {
+            if (c?.column_name && /[A-Z]/.test(c.column_name)) {
+              mixedCaseMap.set(c.column_name.toLowerCase(), c.column_name);
+            }
+          }
+        }
+        if (mixedCaseMap.size === 0 && canonicalTables.length > 0) {
+          const colRes = await client.query(
+            `SELECT column_name FROM information_schema.columns
+             WHERE table_schema = 'public' AND table_name = ANY($1::text[]);`,
+            [canonicalTables]
+          ).catch(() => ({ rows: [] }));
+          for (const r of colRes?.rows || []) {
+            if (r?.column_name && /[A-Z]/.test(r.column_name)) {
+              mixedCaseMap.set(r.column_name.toLowerCase(), r.column_name);
+            }
+          }
         }
 
+        const quotedSql = autoQuoteMixedCaseColumns(cleanedSql, mixedCaseMap);
         executedSql = wrapSqlWithTenantCtes(
-          cleanedSql,
+          quotedSql,
           root,
           canonicalTables,
           tenantPredicates,
@@ -497,4 +618,5 @@ async function executeSafeReadSql({
 module.exports = {
   executeSafeReadSql,
   validateAndExtractAst,
+  autoQuoteMixedCaseColumns,
 };

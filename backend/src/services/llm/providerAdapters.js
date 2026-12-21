@@ -539,6 +539,7 @@ async function callGeminiFallback({
   userPrompt = '',
   expectJson = false,
   jsonSchema = null,
+  schemaHint = null,
   temperature = 0.1,
   maxTokens = 2048,
   timeoutMs = env.llmTimeoutMs || 18000,
@@ -554,6 +555,14 @@ async function callGeminiFallback({
     throw cfgErr;
   }
 
+  let effectiveSystemPrompt = String(systemPrompt || '').trim();
+  if (expectJson && !jsonSchema && schemaHint && typeof schemaHint === 'object') {
+    const schemaInstruction = formatSchemaInstructionForPrompt(schemaHint);
+    if (schemaInstruction) {
+      effectiveSystemPrompt = `${effectiveSystemPrompt}${schemaInstruction}`.trim();
+    }
+  }
+
   try {
     const result = await callGeminiModelWithMetadata(
       model,
@@ -561,7 +570,7 @@ async function callGeminiFallback({
       String(userPrompt || ''),
       expectJson ? jsonSchema : null,
       {
-        systemInstruction: systemPrompt,
+        systemInstruction: effectiveSystemPrompt,
         expectJson,
         temperature,
         maxTokens,

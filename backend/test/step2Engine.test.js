@@ -1317,7 +1317,7 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
                       table_name: 'backorders_dataset',
                       operation: 'update',
                       row_identifier: testBoPass.backorder_id,
-                      updates: { fulfillment_status: 'Allocated' },
+                      updates: { fulfillment_status: 'Review Pending' },
                     },
                   ],
                 },
@@ -1458,7 +1458,7 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
                   table_name: 'backorders_dataset',
                   operation: 'update',
                   row_identifier: `backorder_id = '${testBoPass.backorder_id}'`,
-                  updates: { quantity_allocated: 10 },
+                  updates: { quantity_allocated: 7 },
                 }],
               },
             }],
@@ -1544,6 +1544,118 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
       assert.equal(emailRes.status, 'PREVIEW_READY');
       assert.equal(emailRes.mutations_preview.length, 0);
       assert.equal(emailRes.emails_preview.length, 1);
+
+      // Mixed-case auto-quoting helper (WS2-COM / uploaded CSV tables)
+      const { autoQuoteMixedCaseColumns } = require('../src/services/engine/safeReadSqlExecutor');
+      const mixedMap = new Map([
+        ['order_id', 'Order_ID'],
+        ['batch_code', 'Batch_Code'],
+      ]);
+      assert.equal(
+        autoQuoteMixedCaseColumns("SELECT order_id, batch_code FROM orders WHERE batch_code = 'batch_code'", mixedMap),
+        `SELECT "Order_ID", "Batch_Code" FROM orders WHERE "Batch_Code" = 'batch_code'`
+      );
+
+      // No-op update guard rejects writing identical existing value
+      await assert.rejects(
+        () =>
+          compileActionPreview({
+            businessId: VELOURA_WS_ID,
+            mutations: [
+              {
+                table_name: 'backorders_dataset',
+                operation: 'update',
+                row_identifier: testBoPass.backorder_id,
+                updates: { fulfillment_status: 'Allocated' },
+              },
+            ],
+          }),
+        (err) => err.statusCode === 400 && err.code === 'NOOP_UPDATE_REJECTED'
+      );
+
+      // Hard referenced-document budget ceiling
+      const refBlocks = [
+        { id: 'sys', role: 'static', kind: 'system', protected: true, content: 'SYS '.repeat(100) },
+        {
+          id: 'chunks',
+          role: 'dynamic',
+          kind: 'rrf_chunks',
+          protected: false,
+          items: Array.from({ length: 8 }, (_, idx) => ({
+            isReferencedDocument: true,
+            raw_text: `Manifest row ${idx} `.repeat(80),
+          })),
+          render: (items) => items.map((c) => c.raw_text).join('\n'),
+        },
+        { id: 'user', role: 'dynamic', kind: 'user_prompt', protected: true, content: 'Import rows' },
+      ];
+      const refBudgeted = enforceTokenBudget(refBlocks, 1200);
+      assert.ok(refBudgeted.estimatedTokens <= 1200, `Expected <=1200, got ${refBudgeted.estimatedTokens}`);
+
+      // IntentGateSchema key normalization (lowercase + classification/intent_type aliases)
+      const { IntentGateSchema } = require('../src/services/engine/intentGate');
+      const normalizedGate = IntentGateSchema.parse({
+        classification: 'action',
+        explicitLY_requests_email: true,
+        expanded_queries: ['test'],
+      });
+      assert.equal(normalizedGate.mode, 'ACTION');
+      assert.equal(normalizedGate.explicitly_requests_email, true);
+
+      // formatSqlObservationItems renders run_sql_query rows as pipe tables, not raw JSON objects
+      const { formatSqlObservationItems } = require('../src/services/llm/promptTemplates');
+      const pipeRendered = formatSqlObservationItems([
+        {
+          step: 1,
+          results: [
+            {
+              tool_name: 'run_sql_query',
+              ok: true,
+              tables_used: ['orders'],
+              row_count: 2,
+              rows: [
+                { order_id: 'ORD-1', status: 'Pending', amount: 100 },
+                { order_id: 'ORD-2', status: 'Shipped', amount: 250 },
+              ],
+            },
+          ],
+        },
+      ]);
+      assert.ok(pipeRendered.includes('order_id | status | amount'), 'Expected pipe-table header');
+      assert.ok(pipeRendered.includes('ORD-1 | Pending | 100'), 'Expected pipe-table row');
+      assert.ok(!pipeRendered.includes('"order_id":"ORD-1"'), 'Must not dump raw JSON row');
+
+      // enforceTokenBudget preserves real SQL observation ahead of later guard-only observation
+      const guardSqlBlocks = [
+        { id: 'sys', role: 'static', kind: 'system', protected: true, content: 'SYS '.repeat(120) },
+        {
+          id: 'sql',
+          role: 'dynamic',
+          kind: 'sql_rows',
+          protected: false,
+          items: [
+            { step: 1, results: [{ tool_name: 'run_sql_query', ok: true, guard: 'STALE_GUARD', message: 'old guard '.repeat(40) }] },
+            {
+              step: 2,
+              results: [{
+                tool_name: 'run_sql_query',
+                ok: true,
+                tables_used: ['orders'],
+                row_count: 10,
+                rows: Array.from({ length: 10 }, (_, idx) => ({ order_id: `ORD-${idx + 1}`, email: `u${idx + 1}@ex.com`, status: 'Approved', note: 'x'.repeat(80) })),
+              }],
+            },
+            { step: 3, results: [{ tool_name: 'run_sql_query', ok: true, guard: 'DUPLICATE_SQL_ALREADY_OBSERVED', message: 'repeat '.repeat(25) }] },
+          ],
+          render: formatSqlObservationItems,
+        },
+        { id: 'user', role: 'dynamic', kind: 'user_prompt', protected: true, content: 'Email approved orders' },
+      ];
+      const preservedSql = enforceTokenBudget(guardSqlBlocks, 650);
+      assert.ok(
+        preservedSql.userPrompt.includes('ORD-1') && preservedSql.userPrompt.includes('DUPLICATE_SQL_ALREADY_OBSERVED'),
+        'Expected real SQL data row and latest guard observation to be preserved together'
+      );
     } finally {
       setAdapterOverrides(null);
     }
