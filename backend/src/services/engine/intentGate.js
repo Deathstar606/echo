@@ -31,6 +31,13 @@ function normalizeIntentGatePayload(raw) {
   if (typeof out.action_subtype === 'string') {
     out.action_subtype = out.action_subtype.trim().toLowerCase();
   }
+  if (Array.isArray(out.expanded_queries)) {
+    const cleaned = out.expanded_queries
+      .map((q) => String(q || '').trim())
+      .filter(Boolean)
+      .slice(0, 3);
+    if (cleaned.length > 0) out.expanded_queries = cleaned;
+  }
   return out;
 }
 

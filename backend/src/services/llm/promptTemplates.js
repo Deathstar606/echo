@@ -274,9 +274,13 @@ function buildCacheOrderedPrompt({
       ? CUSTOMER_CARE_SYSTEM_PROMPT
       : OPS_ANALYST_SYSTEM_PROMPT;
 
-  // Order RRF chunks lowest-rank to highest-rank so Rank #1 sits closest to the bottom
+  // Order RRF chunks lowest-rank to highest-rank so Rank #1 sits closest to the bottom,
+  // EXCEPT preserve natural ascending chunk_index order for referenced-document intake manifests.
   const sortedChunksHighFirst = [...(Array.isArray(rrfChunks) ? rrfChunks : [])];
-  const chunksLowestFirst = [...sortedChunksHighFirst].reverse();
+  const isOrderedManifest = sortedChunksHighFirst.some((c) => Boolean(c?.isReferencedDocument));
+  const chunksLowestFirst = isOrderedManifest
+    ? sortedChunksHighFirst
+    : [...sortedChunksHighFirst].reverse();
 
   const blocks = [
     // --- BLOCK 1: STATIC CACHEABLE PREFIX (sent in `system` role) ---

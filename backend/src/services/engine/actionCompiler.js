@@ -401,10 +401,17 @@ async function compileActionPreview({
       }
     }
 
+    const canonicalRowIdent =
+      liveRow[primaryKeyCol] !== undefined &&
+      liveRow[primaryKeyCol] !== null &&
+      String(liveRow[primaryKeyCol]).trim() !== ''
+        ? String(liveRow[primaryKeyCol]).trim()
+        : rowIdent;
+
     mutationsPreview.push({
       table_name: tableName,
       operation: op,
-      row_identifier: rowIdent,
+      row_identifier: canonicalRowIdent,
       row_index: i,
       before: beforePreview,
       after: op === 'delete' ? {} : afterPreview,
@@ -418,7 +425,7 @@ async function compileActionPreview({
       _identifier_col: primaryKeyCol,
       _google_row_index: liveRow._google_row_index ?? null,
     });
-    matchedRowIds.push(rowIdent);
+    matchedRowIds.push(canonicalRowIdent);
   }
 
   // Email preview guard + dynamic anti-hallucinated-recipient verification

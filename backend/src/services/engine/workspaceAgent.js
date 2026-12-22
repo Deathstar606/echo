@@ -154,6 +154,54 @@ async function discoverLiveJoinHints(businessId, tables = []) {
 
 const MAX_STEPS = 5;
 
+const VALID_TOOL_NAMES = new Set([
+  'run_sql_query',
+  'fetch_doc_context',
+  'fetch_workspace_rules',
+  'stage_action_plan',
+  'request_clarification',
+]);
+
+function normalizeAgentStepPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const out = { ...raw };
+  const rawAction = typeof out.action === 'string' ? out.action.trim() : '';
+
+  if (Array.isArray(out.tool_calls)) {
+    out.tool_calls = out.tool_calls.map((tc) => {
+      if (!tc || typeof tc !== 'object') return tc;
+      return {
+        ...tc,
+        tool_name: tc.tool_name || tc.name || tc.tool,
+        args: tc.args && typeof tc.args === 'object' ? tc.args : {},
+      };
+    });
+  }
+
+  if (VALID_TOOL_NAMES.has(rawAction)) {
+    if (!Array.isArray(out.tool_calls) || out.tool_calls.length === 0) {
+      let inferredArgs = out.args && typeof out.args === 'object' ? out.args : null;
+      if (!inferredArgs) {
+        const rest = {};
+        for (const [k, v] of Object.entries(out)) {
+          if (k === 'thought' || k === 'action' || k === 'tool_calls' || k === 'final_answer' || k === 'args') continue;
+          rest[k] = v;
+        }
+        inferredArgs = rest;
+      }
+      out.tool_calls = [{ tool_name: rawAction, args: inferredArgs }];
+    }
+    out.action = 'call_tools';
+  } else if (rawAction !== 'call_tools' && rawAction !== 'final_answer') {
+    if (Array.isArray(out.tool_calls) && out.tool_calls.length > 0) {
+      out.action = 'call_tools';
+    } else if (out.final_answer && typeof out.final_answer === 'object') {
+      out.action = 'final_answer';
+    }
+  }
+  return out;
+}
+
 const ToolCallSchema = z.object({
   tool_name: z.enum([
     'run_sql_query',
@@ -165,27 +213,30 @@ const ToolCallSchema = z.object({
   args: z.record(z.string(), z.any()).default({}),
 });
 
-const AgentStepSchema = z.object({
-  thought: z.string().optional(),
-  action: z.enum(['call_tools', 'final_answer']),
-  tool_calls: z.array(ToolCallSchema).optional(),
-  final_answer: z
-    .object({
-      answer: z.string(),
-      category: z.string().optional(),
-      missing_information: z.array(z.string()).optional(),
-      citations: z.array(z.any()).optional(),
-      unselected_sources_hint: z
-        .object({
-          tables: z.array(z.string()).optional(),
-          documents: z
-            .array(z.object({ doc_id: z.string(), filename: z.string() }))
-            .optional(),
-        })
-        .optional(),
-    })
-    .optional(),
-});
+const AgentStepSchema = z.preprocess(
+  normalizeAgentStepPayload,
+  z.object({
+    thought: z.string().optional(),
+    action: z.enum(['call_tools', 'final_answer']),
+    tool_calls: z.array(ToolCallSchema).optional(),
+    final_answer: z
+      .object({
+        answer: z.string(),
+        category: z.string().optional(),
+        missing_information: z.array(z.string()).optional(),
+        citations: z.array(z.any()).optional(),
+        unselected_sources_hint: z
+          .object({
+            tables: z.array(z.string()).optional(),
+            documents: z
+              .array(z.object({ doc_id: z.string(), filename: z.string() }))
+              .optional(),
+          })
+          .optional(),
+      })
+      .optional(),
+  })
+);
 
 const READ_TOOLS = [
   {
@@ -665,6 +716,7 @@ async function runWorkspaceAgent({
   const observedCitations = [];
   const stepObservations = [];
   const executedSqlCache = new Map();
+  const fetchedDocKeys = new Set();
   let unselectedHint = null;
   let stepsExecuted = 0;
   let dynamicRulesMode = gate.rulesMode;
@@ -749,7 +801,7 @@ async function runWorkspaceAgent({
       zodSchema: AgentStepSchema,
       modelTier: 'reasoning',
       stage: `engine_step_${step}`,
-      maxInputTokens: 3650,
+      maxInputTokens: gate.requiresDocumentIntake ? 4250 : 3650,
     });
 
     const parsed = stepRes.data;
@@ -1018,6 +1070,18 @@ async function runWorkspaceAgent({
 
               const useAllChunks =
                 args.fetch_all_chunks === true || gate.requiresDocumentIntake === true;
+              const docFetchKey = `${useAllChunks ? 'ALL' : String(args.query || prompt).trim().toLowerCase().slice(0, 80)}::${[...scopedDocIds].sort().join(',')}`;
+              if (fetchedDocKeys.has(docFetchKey) && observedChunks.length > 0) {
+                return {
+                  tool_name: 'fetch_doc_context',
+                  ok: true,
+                  guard: 'DOC_CONTEXT_ALREADY_LOADED',
+                  count: observedChunks.length,
+                  message: allowActionTools
+                    ? 'These document chunks are ALREADY loaded in HYBRID RRF DOCUMENT CHUNKS above. Do NOT call fetch_doc_context again; call stage_action_plan or request_clarification NOW.'
+                    : 'These document chunks are ALREADY loaded in HYBRID RRF DOCUMENT CHUNKS above. Do NOT call fetch_doc_context again; emit final_answer NOW.',
+                };
+              }
               const chunks = useAllChunks
                 ? await fetchAllDocumentChunks({
                     workspaceId: businessId,
@@ -1037,6 +1101,9 @@ async function runWorkspaceAgent({
                   observedChunks.push(c);
                 }
                 if (c.citation) observedCitations.push(c.citation);
+              }
+              if (chunks.length > 0) {
+                fetchedDocKeys.add(docFetchKey);
               }
 
               // Return compact metadata only to avoid duplicating full chunk text in BOTH rrf_chunks and stepObservations.

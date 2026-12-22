@@ -560,7 +560,7 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
     if (chunkBlock && Array.isArray(chunkBlock.items) && chunkBlock.items.length > 0) {
       chunkBlock.items = chunkBlock.items.map((c) => {
         const next = { ...c };
-        const capLen = next.isReferencedDocument ? 750 : 160;
+        const capLen = next.isReferencedDocument ? (limit >= 2500 ? 1100 : 750) : 160;
         if (typeof next.raw_text === 'string' && next.raw_text.length > capLen) {
           next.raw_text = next.raw_text.slice(0, capLen);
         } else if (typeof next.text === 'string' && next.text.length > capLen) {
@@ -578,14 +578,16 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
   if (measured.estimatedTokens > limit) {
     const chunkBlock = workingBlocks.find((b) => b.kind === 'rrf_chunks' && !b.protected);
     if (chunkBlock && Array.isArray(chunkBlock.items) && chunkBlock.items.length > 0) {
-      for (const maxLen of [650, 450, 300]) {
+      const caps = limit >= 2500 ? [900] : [650, 450, 300];
+      for (const maxLen of caps) {
         if (measured.estimatedTokens <= limit) break;
         chunkBlock.items = chunkBlock.items.map((c) => {
           const next = { ...c };
-          if (typeof next.raw_text === 'string' && next.raw_text.length > maxLen) {
-            next.raw_text = next.raw_text.slice(0, maxLen);
-          } else if (typeof next.text === 'string' && next.text.length > maxLen) {
-            next.text = next.text.slice(0, maxLen);
+          const effectiveCap = next.isReferencedDocument && limit >= 2500 ? Math.max(900, maxLen) : maxLen;
+          if (typeof next.raw_text === 'string' && next.raw_text.length > effectiveCap) {
+            next.raw_text = next.raw_text.slice(0, effectiveCap);
+          } else if (typeof next.text === 'string' && next.text.length > effectiveCap) {
+            next.text = next.text.slice(0, effectiveCap);
           }
           return next;
         });
@@ -594,9 +596,14 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
         measured = measureBlocks(workingBlocks);
       }
       while (measured.estimatedTokens > limit && chunkBlock.items.length > 4) {
-        chunkBlock.items.shift();
+        const dropIdx =
+          limit >= 2500
+            ? chunkBlock.items.findIndex((c) => !c?.isReferencedDocument)
+            : 0;
+        if (dropIdx < 0) break;
+        chunkBlock.items.splice(dropIdx, 1);
         trimmed = true;
-        trimLog.push('Hard-dropped excess lowest-priority chunk above 4 to satisfy budget ceiling');
+        trimLog.push('Hard-dropped excess lowest-priority non-referenced chunk above 4 to satisfy budget ceiling');
         measured = measureBlocks(workingBlocks);
       }
     }
