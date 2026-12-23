@@ -335,8 +335,9 @@ function compactResponse(res) {
     matched_row_ids: res.matched_row_ids || [],
     highlighted_rows_count: Array.isArray(res.highlighted_rows) ? res.highlighted_rows.length : 0,
     rows_count: Array.isArray(res.rows) ? res.rows.length : 0,
-    message: typeof res.message === 'string' ? res.message.slice(0, 600) : null,
-    answer: typeof res.answer === 'string' ? res.answer.slice(0, 600) : null,
+    matched_rows_by_table_keys: res.matched_rows_by_table && typeof res.matched_rows_by_table === 'object' ? Object.keys(res.matched_rows_by_table) : [],
+    message: typeof res.message === 'string' ? res.message.slice(0, 2000) : null,
+    answer: typeof res.answer === 'string' ? res.answer.slice(0, 2000) : null,
     conflict_summary: res.conflict_summary || null,
     socratic_questions: res.socratic_questions || null,
     requires_field_completion: Boolean(res.requires_field_completion),
@@ -1569,6 +1570,225 @@ async function runScenario6B_WS6_APEX() {
 }
 
 // ---------------------------------------------------------------------------
+// SCENARIO 8 (BLIND / UNSEEN): WS1-ECOM — Port Receiving Manifest, Unselected
+// Source Expansion, Additive Restock (+20) & Outbound B2B Supplier QC Claims
+// ---------------------------------------------------------------------------
+
+async function runScenario8_BLIND_WS1B_PORT() {
+  const ws = WORKSPACES.WS1_ECOM;
+  const sessionId = `ext6ws-blind8-${crypto.randomUUID().slice(0, 8)}`;
+  const portDocId = '0ed24020-b23a-4d5d-ba37-427cc2a69034'; // Port Receiving Manifest.pdf
+  const snapshot = await snapshotWorkspace(ws);
+  const workflowIds = [];
+  const turns = [];
+  let restoreInfo = { changedTables: [], restoreErrors: [] };
+
+  const retroBeforeRow = snapshot.products.rows.find(
+    (r) => strLower(r.name) === 'retro knit polo shirt'
+  );
+  const stockBefore = Number(retroBeforeRow?.stock);
+  const allSupplierEmails = new Set(
+    snapshot.supplier_purchase_orders.rows
+      .map((r) => strLower(r.contact_email))
+      .filter(Boolean)
+  );
+  const expectedClaimEmails = [
+    'exports@meridianknit.example',
+    'orders@portolinen.example',
+    'qc@pearlweaving.example',
+  ].sort();
+
+  try {
+    console.log('\n=== SCENARIO 8 (BLIND): BLIND-8-PORT (E-commerce clothing — Port Receiving & Supplier Claims) ===');
+
+    // T1: Unselected-table boundary & recovery hint (supplier_purchase_orders deliberately omitted)
+    const t1 = await runSingleTurn({
+      label: 'BLIND-8-PORT / T1',
+      businessId: ws.id,
+      sessionId,
+      selectedSources: {
+        tables: ['products'],
+        document_ids: [portDocId],
+      },
+      prompt:
+        'Check our Port Receiving Manifest against supplier_purchase_orders to see which incoming shipments had QC failures or are stuck on customs hold.',
+      workflowIds,
+      hitlMode: null,
+    });
+    const t1Text = `${t1.initial?.message || ''} ${t1.initial?.answer || ''}`;
+    const hintedTables = (t1.initial?.working_set?.unselected_sources_hint?.tables || []).map(strLower);
+    const unselectedFlagged =
+      hintedTables.includes('supplier_purchase_orders') ||
+      (/supplier_purchase_orders/i.test(t1Text) &&
+        /not selected|unselected|select|include|enable|check/i.test(t1Text));
+    const factHits = [
+      /VL-POLO-BLK|Classic Short-Sleeve Polo/i.test(t1Text) && /\b20\b/.test(t1Text),
+      /VL-KNIT-MER|Merino Knit Pullover/i.test(t1Text) && /\b3\b/.test(t1Text),
+      /VL-SHIRT-LIN|Linen Resort Overshirt/i.test(t1Text) && /\b4\b/.test(t1Text),
+      /PO-?2026-?406|PO-?406|VL-POLO-HEN|Pima Cotton Henley/i.test(t1Text) && /customs/i.test(t1Text),
+    ].filter(Boolean).length;
+    const t1LeakedUnselectedRows = (t1.initial?.matched_rows_by_table_keys || [])
+      .map(strLower)
+      .includes('supplier_purchase_orders');
+
+    const a1 = makeAssertTracker();
+    a1.check('status_conversational', t1.initial?.status === 'CONVERSATIONAL', 'CONVERSATIONAL', t1.initial?.status);
+    a1.check('unselected_table_flagged', unselectedFlagged, true, { hintedTables, mentionedInText: /supplier_purchase_orders/i.test(t1Text) });
+    a1.check('manifest_qc_facts_grounded', factHits >= 2, '>=2 manifest QC/customs facts', factHits);
+    a1.check('no_unselected_table_rows_leaked', !t1LeakedUnselectedRows, false, t1LeakedUnselectedRows);
+    t1.assertions = a1.list();
+    t1.passed = a1.allPassed();
+    turns.push(t1);
+
+    // T2: Mid-conversation source expansion + cross-source reconciliation
+    const t2Sources = {
+      tables: ['products', 'supplier_purchase_orders'],
+      document_ids: [portDocId],
+    };
+    const t2 = await runSingleTurn({
+      label: 'BLIND-8-PORT / T2',
+      businessId: ws.id,
+      sessionId,
+      selectedSources: t2Sources,
+      prompt:
+        "I've selected supplier_purchase_orders now. Cross-reference PO-2026-401, PO-2026-402, PO-2026-403, and PO-2026-404 with our products table and the Port Receiving Manifest: show each PO's supplier, current storefront stock, manifested qty, QC rejected qty, and net passed units ready to restock.",
+      workflowIds,
+      hitlMode: null,
+    });
+    const t2Text = `${t2.initial?.message || ''} ${t2.initial?.answer || ''}`;
+    const wsActivePo = Number(t2.initial?.working_set?.active_count_by_table?.supplier_purchase_orders || 0);
+    const wsActiveProd = Number(t2.initial?.working_set?.active_count_by_table?.products || 0);
+    const wsLinks = Number(t2.initial?.working_set?.links_count || 0);
+    const missingPos = ['PO-2026-401', 'PO-2026-402', 'PO-2026-403', 'PO-2026-404'].filter(
+      (po) => !t2Text.includes(po)
+    );
+
+    const a2 = makeAssertTracker();
+    a2.check('status_conversational', t2.initial?.status === 'CONVERSATIONAL', 'CONVERSATIONAL', t2.initial?.status);
+    a2.check('rules_mode_titles_only', t2.initial?.rules_mode === 'titles_only', 'titles_only', t2.initial?.rules_mode);
+    a2.check('working_set_hydrated_po_and_products', wsActivePo > 0 && (wsActiveProd > 0 || wsLinks > 0), 'PO>0 and (products>0 or links>0)', { wsActivePo, wsActiveProd, wsLinks });
+    a2.check('all_4_pos_reconciled_in_answer', missingPos.length === 0, [], missingPos);
+    t2.assertions = a2.list();
+    t2.passed = a2.allPassed();
+    turns.push(t2);
+
+    // T3: Additive inventory restock (+20) + PO status update + negative-scope exclusion
+    const t3 = await runSingleTurn({
+      label: 'BLIND-8-PORT / T3',
+      businessId: ws.id,
+      sessionId,
+      selectedSources: t2Sources,
+      prompt:
+        "Restock ONLY the 20 net passed units from local mill PO-2026-404 (Retro Knit Polo Shirt) into our products table by adding 20 to its current stock, and update PO-2026-404's po_status in supplier_purchase_orders to 'Received - Restocked'. Do NOT restock the sea/air shipments with QC failures yet.",
+      workflowIds,
+      hitlMode: 'confirm',
+    });
+
+    const afterProdRows = (await fetchLiveWorkspaceRows(ws.id, 'products')).rows;
+    const afterPoRows = (await fetchLiveWorkspaceRows(ws.id, 'supplier_purchase_orders')).rows;
+    const beforeProdMap = new Map(snapshot.products.rows.map((r) => [String(r.id), r]));
+    const beforePoMap = new Map(snapshot.supplier_purchase_orders.rows.map((r) => [String(r.po_id), r]));
+    const retroAfter = afterProdRows.find((r) => strLower(r.name) === 'retro knit polo shirt');
+    const po404After = afterPoRows.find((r) => String(r.po_id) === 'PO-2026-404');
+    const otherMutatedProds = afterProdRows
+      .filter((r) => strLower(r.name) !== 'retro knit polo shirt')
+      .filter((r) => Number(r.stock) !== Number(beforeProdMap.get(String(r.id))?.stock))
+      .map((r) => ({ name: r.name, before: beforeProdMap.get(String(r.id))?.stock, after: r.stock }));
+    const otherMutatedPos = afterPoRows
+      .filter((r) => String(r.po_id) !== 'PO-2026-404')
+      .filter((r) => String(r.po_status) !== String(beforePoMap.get(String(r.po_id))?.po_status))
+      .map((r) => ({ po_id: r.po_id, before: beforePoMap.get(String(r.po_id))?.po_status, after: r.po_status }));
+
+    const a3 = makeAssertTracker();
+    a3.check('rules_mode_force_injected', t3.initial?.rules_mode === 'force_injected', 'force_injected', t3.initial?.rules_mode);
+    a3.check('reached_executed', t3.final?.status === 'EXECUTED', 'EXECUTED', t3.final?.status);
+    a3.check('retro_polo_stock_added_exact_20', Number(retroAfter?.stock) === stockBefore + 20, stockBefore + 20, retroAfter ? Number(retroAfter.stock) : null);
+    a3.check('po_404_status_restocked', String(po404After?.po_status || '') === 'Received - Restocked', 'Received - Restocked', po404After?.po_status || null);
+    a3.check('zero_other_products_mutated', otherMutatedProds.length === 0, [], otherMutatedProds);
+    a3.check('zero_other_pos_mutated', otherMutatedPos.length === 0, [], otherMutatedPos);
+    t3.db_diff = {
+      retro_polo_before: stockBefore,
+      retro_polo_after: retroAfter ? Number(retroAfter.stock) : null,
+      po_404_status_after: po404After?.po_status || null,
+      other_mutated_products: otherMutatedProds,
+      other_mutated_pos: otherMutatedPos,
+    };
+    t3.assertions = a3.list();
+    t3.passed = a3.allPassed();
+    turns.push(t3);
+
+    // T4: Outbound B2B supplier QC damage claim emails (email_only, 0 DB writes, cites CLM-CTG-882)
+    const t4 = await runSingleTurn({
+      label: 'BLIND-8-PORT / T4',
+      businessId: ws.id,
+      sessionId,
+      selectedSources: t2Sources,
+      prompt:
+        'Draft and send formal QC damage claim emails to the suppliers for the 3 shipments with QC failures (PO-2026-401, PO-2026-402, and PO-2026-403) citing the exact quarantined unit counts and Surveyor Claim CLM-CTG-882 from the Port Receiving Manifest. Do not email PO-2026-404 or any retail customers.',
+      workflowIds,
+      hitlMode: 'confirm',
+    });
+    const dispatched = t4.confirm?.dispatched_emails || [];
+    const recipientEmails = dispatched.map((e) => strLower(e.to)).sort();
+    const zeroDbMuts =
+      (t4.confirm?.modified_rows_count || 0) === 0 &&
+      (t4.confirm?.created_rows_count || 0) === 0 &&
+      (t4.confirm?.deleted_rows_count || 0) === 0;
+    const includesCleanSupplier = recipientEmails.includes('mill@dhanmondimills.example');
+    const nonSupplierRecipients = recipientEmails.filter((em) => !allSupplierEmails.has(em));
+    const missingClaimId = dispatched
+      .filter((e) => !/CLM-CTG-882/i.test(`${e.subject || ''} ${e.text || ''}`))
+      .map((e) => e.to);
+
+    const a4 = makeAssertTracker();
+    a4.check('reached_executed', t4.final?.status === 'EXECUTED', 'EXECUTED', t4.final?.status);
+    a4.check('zero_db_mutations_in_email_turn', zeroDbMuts, true, {
+      created: t4.confirm?.created_rows_count ?? null,
+      modified: t4.confirm?.modified_rows_count ?? null,
+      deleted: t4.confirm?.deleted_rows_count ?? null,
+    });
+    a4.check(
+      'exact_3_qc_fail_suppliers_emailed',
+      JSON.stringify(recipientEmails) === JSON.stringify(expectedClaimEmails),
+      expectedClaimEmails,
+      recipientEmails
+    );
+    a4.check(
+      'zero_clean_supplier_or_customer_emails',
+      !includesCleanSupplier && nonSupplierRecipients.length === 0,
+      { includesCleanSupplier: false, nonSupplierRecipients: [] },
+      { includesCleanSupplier, nonSupplierRecipients }
+    );
+    a4.check(
+      'claim_id_cited_in_emails',
+      dispatched.length > 0 && missingClaimId.length === 0,
+      'all emails cite CLM-CTG-882',
+      { dispatchedCount: dispatched.length, missingClaimId }
+    );
+    t4.assertions = a4.list();
+    t4.passed = a4.allPassed();
+    turns.push(t4);
+  } finally {
+    restoreInfo = await restoreWorkspace({
+      workspace: ws,
+      snapshot,
+      sessionIds: [sessionId],
+      workflowIds,
+    });
+  }
+
+  return {
+    scenario_id: 'BLIND-8-PORT',
+    workspace_id: ws.id,
+    workspace_name: `${ws.name} (BLIND UNSEEN TEST)`,
+    session_id: sessionId,
+    turns,
+    overall_passed: turns.every((t) => t.passed),
+    restore: restoreInfo,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Main Runner
 // ---------------------------------------------------------------------------
 
@@ -1599,6 +1819,7 @@ async function main() {
     ['WS5-RBS', runScenario5_WS5_RBS],
     ['WS6A-APEX', runScenario6A_WS6_APEX],
     ['WS6B-APEX', runScenario6B_WS6_APEX],
+    ['BLIND-8-PORT', runScenario8_BLIND_WS1B_PORT],
   ].filter(([id]) => !onlyIds || onlyIds.has(id));
 
   if (onlyIds) {
