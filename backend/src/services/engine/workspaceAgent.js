@@ -198,6 +198,23 @@ function normalizeAgentStepPayload(raw) {
       out.action = 'call_tools';
     } else if (out.final_answer && typeof out.final_answer === 'object') {
       out.action = 'final_answer';
+    } else if (Array.isArray(out.mutations) || Array.isArray(out.emails)) {
+      out.action = 'call_tools';
+      out.tool_calls = [{
+        tool_name: 'stage_action_plan',
+        args: {
+          mutations: Array.isArray(out.mutations) ? out.mutations : [],
+          emails: Array.isArray(out.emails) ? out.emails : [],
+          ...(out.workflow_type ? { workflow_type: out.workflow_type } : {}),
+          ...(Array.isArray(out.citations) ? { citations: out.citations } : {}),
+        },
+      }];
+    } else if (typeof out.answer === 'string' && out.answer.trim()) {
+      out.action = 'final_answer';
+      out.final_answer = {
+        answer: out.answer,
+        citations: Array.isArray(out.citations) ? out.citations : [],
+      };
     }
   }
   return out;
@@ -738,6 +755,7 @@ async function runWorkspaceAgent({
 
   let maxLoopSteps = effectiveMaxSteps;
   let noopRecoveryUsed = false;
+  let multiTableReminderUsed = false;
 
   for (let step = 1; step <= maxLoopSteps; step += 1) {
     stepsExecuted = step;
@@ -1358,6 +1376,50 @@ async function runWorkspaceAgent({
           }
         }
 
+        // Guard 5: Domain-agnostic multi-table link completeness check
+        if (
+          gate.actionSubtype !== 'email_only' &&
+          !multiTableReminderUsed &&
+          step < maxLoopSteps &&
+          Array.isArray(workingSet?.links) &&
+          workingSet.links.length > 0 &&
+          plannedMutations.length > 0
+        ) {
+          const mutatedTableSet = new Set(
+            plannedMutations.map((m) => String(m?.table_name || '').trim().toLowerCase()).filter(Boolean)
+          );
+          if (mutatedTableSet.size === 1) {
+            const mutatedLower = Array.from(mutatedTableSet)[0];
+            const linkedPrimaryTbl = workingSet.links
+              .map((l) =>
+                String(l?.to_table || '').toLowerCase() === mutatedLower &&
+                String(l?.from_table || '').toLowerCase() !== mutatedLower
+                  ? String(l.from_table)
+                  : null
+              )
+              .find(Boolean);
+            const activeLinkedRows =
+              linkedPrimaryTbl && Array.isArray(workingSet.tables?.[linkedPrimaryTbl]?.active_rows)
+                ? workingSet.tables[linkedPrimaryTbl].active_rows
+                : [];
+            if (linkedPrimaryTbl && activeLinkedRows.length > 0) {
+              multiTableReminderUsed = true;
+              const sampleIds = activeLinkedRows.slice(0, 12).map((r) => r.id).join(', ');
+              stepObservations.push({
+                step,
+                results: [{
+                  guard: 'MULTI_TABLE_LINK_CHECK',
+                  mutated_table: mutatedLower,
+                  unmutated_linked_table: linkedPrimaryTbl,
+                  active_linked_ids: sampleIds,
+                  message: `You staged mutations only on "${mutatedLower}" without updating linked active rows in "${linkedPrimaryTbl}" (${sampleIds}). If the request also requires updating statuses/records in "${linkedPrimaryTbl}", include BOTH tables in a single stage_action_plan call. Otherwise re-call stage_action_plan as-is.`,
+                }],
+              });
+              continue;
+            }
+          }
+        }
+
         const rawCits =
           validatedArgs.citations.length > 0 ? validatedArgs.citations : observedCitations;
         const verified = verifyCitations(rawCits, observedChunks, observedRowsFlat);
@@ -1462,6 +1524,7 @@ async function runWorkspaceAgent({
       ].filter(Boolean).join('\n\n'),
     });
 
+    let finalizeDiag = 'missing stage_action_plan call';
     try {
       const finRes = await invokeStructuredLLM({
         promptBlocks: finalizeBuilt.blocks,
@@ -1475,7 +1538,11 @@ async function runWorkspaceAgent({
       const stageCall = finCalls.find((tc) => tc.tool_name === 'stage_action_plan');
       if (stageCall) {
         const validated = validateStageActionPlanArgs(stageCall.args || {});
-        if (validated.ok && (validated.mutations.length > 0 || validated.emails.length > 0)) {
+        if (!validated.ok) {
+          finalizeDiag = `invalid stage_action_plan args: ${(validated.errors || []).join('; ')}`;
+        } else if (validated.mutations.length === 0 && validated.emails.length === 0) {
+          finalizeDiag = 'stage_action_plan contained 0 mutations and 0 emails';
+        } else {
           const verifiedFin = verifyCitations(
             Array.isArray(validated.citations) && validated.citations.length > 0
               ? validated.citations
@@ -1522,7 +1589,7 @@ async function runWorkspaceAgent({
     }
 
     const failErr = new AppError(
-      'Turn 2 resolution could not stage an action plan after bounded finalization pass.',
+      `Turn 2 resolution could not stage an action plan after bounded finalization pass (${finalizeDiag}).`,
       422
     );
     failErr.code = 'TURN2_STAGING_FAILED';
@@ -1877,6 +1944,7 @@ async function generateWorkspaceCustomerReply({
 
 module.exports = {
   MAX_STEPS,
+  normalizeAgentStepPayload,
   runWorkspaceAgent,
   executeWorkspaceOperation,
   resolveSocraticWorkflow,

@@ -372,21 +372,27 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
       if (droppedChunks > 0) {
         trimLog.push(`Dropped ${droppedChunks} lowest-ranked RRF chunk(s), kept ${chunkBlock.items.length}`);
       }
-      // If still over budget, trim excerpt length while giving referenced documents wider minimum floor
+      // If still over budget, trim NON-referenced chunk excerpt length first so manifest/referenced docs stay intact until rules & memory are trimmed.
       if (measured.estimatedTokens > limit && chunkBlock.items.length > 0) {
+        let nonRefTrimmed = false;
         chunkBlock.items = chunkBlock.items.map((c) => {
           const next = { ...c };
-          const maxLen = next.isReferencedDocument ? 1000 : 380;
+          if (next.isReferencedDocument) return next;
+          const maxLen = 380;
           if (typeof next.raw_text === 'string' && next.raw_text.length > maxLen) {
             next.raw_text = next.raw_text.slice(0, maxLen);
+            nonRefTrimmed = true;
           } else if (typeof next.text === 'string' && next.text.length > maxLen) {
             next.text = next.text.slice(0, maxLen);
+            nonRefTrimmed = true;
           }
           return next;
         });
-        trimmed = true;
-        trimLog.push('Compacted remaining RRF chunk text');
-        measured = measureBlocks(workingBlocks);
+        if (nonRefTrimmed) {
+          trimmed = true;
+          trimLog.push('Compacted remaining non-referenced RRF chunk text');
+          measured = measureBlocks(workingBlocks);
+        }
       }
     }
   }
@@ -645,7 +651,16 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
     }
   }
 
-  // Stage 4: Hard safety trim on sql_rows, referenced document chunks, memory, and working_set summaries if still exceeding cap
+  // Stage 4: Drop remaining memory FIRST before hard-truncating referenced document chunks
+  if (measured.estimatedTokens > limit) {
+    const memBlock = workingBlocks.find((b) => b.kind === 'memory' && !b.protected);
+    if (memBlock && Array.isArray(memBlock.items) && memBlock.items.length > 0) {
+      memBlock.items = [];
+      trimmed = true;
+      trimLog.push('Dropped remaining memory block to satisfy hard ceiling');
+      measured = measureBlocks(workingBlocks);
+    }
+  }
   if (measured.estimatedTokens > limit) {
     const chunkBlock = workingBlocks.find((b) => b.kind === 'rrf_chunks' && !b.protected);
     if (chunkBlock && Array.isArray(chunkBlock.items) && chunkBlock.items.length > 0) {
@@ -674,15 +689,6 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
         trimLog.push('Hard-dropped excess lowest-priority chunk to satisfy hard ceiling');
         measured = measureBlocks(workingBlocks);
       }
-    }
-  }
-  if (measured.estimatedTokens > limit) {
-    const memBlock = workingBlocks.find((b) => b.kind === 'memory' && !b.protected);
-    if (memBlock && Array.isArray(memBlock.items) && memBlock.items.length > 0) {
-      memBlock.items = [];
-      trimmed = true;
-      trimLog.push('Dropped remaining memory block to satisfy hard ceiling');
-      measured = measureBlocks(workingBlocks);
     }
   }
   if (measured.estimatedTokens > limit) {

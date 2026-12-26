@@ -2186,4 +2186,65 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
       setAdapterOverrides(null);
     }
   });
+
+  it('Cycle 2: normalizeAgentStepPayload unwraps bare {mutations,emails} and {answer} payloads without repair', () => {
+    const { normalizeAgentStepPayload } = require('../src/services/engine/workspaceAgent');
+    const wrappedStage = normalizeAgentStepPayload({
+      mutations: [{ table_name: 'products', operation: 'update', row_identifier: 'P-1', updates: { stock: 5 } }],
+      emails: [],
+    });
+    assert.equal(wrappedStage.action, 'call_tools');
+    assert.equal(wrappedStage.tool_calls[0].tool_name, 'stage_action_plan');
+    assert.equal(wrappedStage.tool_calls[0].args.mutations.length, 1);
+
+    const wrappedAnswer = normalizeAgentStepPayload({
+      answer: 'Found 3 matching orders.',
+      citations: [],
+    });
+    assert.equal(wrappedAnswer.action, 'final_answer');
+    assert.equal(wrappedAnswer.final_answer.answer, 'Found 3 matching orders.');
+  });
+
+  it('Cycle 2: enforceTokenBudget drops memory before truncating isReferencedDocument chunks', () => {
+    const refMarker = 'REF_MANIFEST_FULL_RECORD_RBS_ORD_101';
+    const blocks = [
+      { id: 'sys', role: 'static', kind: 'system', protected: true, content: 'SYS '.repeat(120) },
+      {
+        id: 'chunks',
+        role: 'dynamic',
+        kind: 'rrf_chunks',
+        protected: false,
+        items: [
+          {
+            chunk_id: 'ref-1',
+            filename: 'manifest.pdf',
+            locator: 'Page 1',
+            isReferencedDocument: true,
+            raw_text: `${'A'.repeat(950)} ${refMarker}`,
+          },
+          {
+            chunk_id: 'nonref-1',
+            filename: 'other.pdf',
+            locator: 'Page 2',
+            isReferencedDocument: false,
+            raw_text: 'OTHER '.repeat(220),
+          },
+        ],
+        render: (items) => items.map((c) => `[${c.chunk_id}] ${c.raw_text}`).join('\n'),
+      },
+      {
+        id: 'memory',
+        role: 'dynamic',
+        kind: 'memory',
+        protected: false,
+        items: Array.from({ length: 5 }, (_, i) => `MEM_${i}: ` + 'history '.repeat(120)),
+        render: (items) => items.join('\n'),
+      },
+      { id: 'user', role: 'dynamic', kind: 'user_prompt', protected: true, content: 'Import manifest' },
+    ];
+
+    const res = enforceTokenBudget(blocks, 1300);
+    assert.ok(res.estimatedTokens <= 1300);
+    assert.ok(res.trimLog.some((l) => l.toLowerCase().includes('memory')), 'Expected memory dropped before referenced chunks');
+  });
 });
