@@ -63,6 +63,10 @@ const MUTATION_VERB_RE =
   /\b(?:create|add|insert|import|sync|load|ingest|update|modify|mutate|allocate|deduct|set|mark|assign|reassign|schedule|approve|divert|fulfill|hold|upgrade|increase|decrease|delete|remove|archive|cancel|refund|process|close|bill)\b/i;
 const EMAIL_VERB_RE =
   /\b(?:email|e-mail|notify|notification|send\s+(?:an?\s+)?(?:email|message|update|confirmation)|draft\s+(?:an?\s+)?email)\b/i;
+const EMAIL_ACTION_PROMOTE_RE =
+  /\b(?:(?:send|draft|compose|write|dispatch|issue|mail)\s+(?:an?\s+|the\s+|all\s+|out\s+|follow[\s-]*up\s+|dispatch[\s-]*status\s+|confirmation\s+|update\s+|notification\s+|client\s+|customer\s+|supplier\s+)*(?:e-?mails?|messages?|updates?|confirmations?|notifications?)|(?:e-?mail|notify)\s+(?:all\s+|every\s+|the\s+|each\s+|affected\s+|upgraded\s+|qualifying\s+|stockist|client|customer|supplier|account|physician|recipient|them|him|her))\b/i;
+const EMAIL_NEGATION_RE =
+  /\b(?:do\s+not|don'?t|never|without)\s+(?:send|draft|e-?mail|notify|compose|dispatch)\b/i;
 const INTAKE_VERB_RE =
   /\b(?:import|add|insert|intake|load|sync|ingest)\b/i;
 
@@ -281,11 +285,15 @@ async function runIntentGate({
   const data = gateResult.data || {};
   const governanceDeferral =
     !isCustomer && GOVERNANCE_ACTION_RE.test(cleanPrompt) && CLARIFY_DEFERRAL_RE.test(cleanPrompt);
+  const explicitEmailAction =
+    !isCustomer &&
+    EMAIL_ACTION_PROMOTE_RE.test(cleanPrompt) &&
+    !EMAIL_NEGATION_RE.test(cleanPrompt);
   const prefersClarification =
     !isCustomer && (Boolean(data.prefers_clarification) || governanceDeferral);
   const mode = isCustomer
     ? 'READ_ONLY'
-    : data.mode === 'ACTION' || prefersClarification
+    : data.mode === 'ACTION' || prefersClarification || explicitEmailAction
       ? 'ACTION'
       : 'READ_ONLY';
   const expandedQueries = Array.isArray(data.expanded_queries) && data.expanded_queries.length > 0
@@ -293,7 +301,9 @@ async function runIntentGate({
     : [cleanPrompt];
   const explicitlyRequestsEmail = isCustomer
     ? false
-    : Boolean(data.explicitly_requests_email) || (mode === 'ACTION' && EMAIL_VERB_RE.test(cleanPrompt));
+    : Boolean(data.explicitly_requests_email) ||
+      explicitEmailAction ||
+      (mode === 'ACTION' && EMAIL_VERB_RE.test(cleanPrompt));
   const explicitRuleReferences = Array.isArray(data.explicit_rule_references)
     ? data.explicit_rule_references.map((s) => String(s || '').trim()).filter(Boolean)
     : [];

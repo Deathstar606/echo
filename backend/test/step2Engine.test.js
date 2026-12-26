@@ -1796,4 +1796,394 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
     assert.ok(directive.includes("WHERE order_id IN ('ORD-101', 'ORD-102''A')"));
     assert.ok(!directive.includes('ORD-999'), 'Excluded rows must not appear in anchored active PK list');
   });
+
+  it('Wave 2 (FIX-01): fetch_workspace_rules retains >400 chars up to 1800 including Option A/B clauses', async () => {
+    const longRuleText = [
+      '6. MOBILE WALLET 10,000 BDT SINGLE-TRANSACTION CAP & SPLIT PAYOUTS',
+      'Merchant gateway limits restrict single automated refund reversals to 10,000 BDT per API settlement batch. Whenever a prepaid order exceeds 10,000 BDT and requires a cash reversal, pause in CLARIFICATION_REQUIRED and explain all options thoroughly. '.repeat(2),
+      '- OPTION A (Split Cap Settlement): Refund 10,000 BDT back to wallet and issue remaining balance as Instant Store Wallet Credit.',
+      '- OPTION B (Treasury Manual EFT Override): Route entire order balance to manual Corporate Bank EFT Payout verification.',
+    ].join('\n');
+    const rule = await createWorkspaceRule(VELOURA_WS_ID, {
+      title: 'Long Split Cap Settlement SOP',
+      rule_type: 'text',
+      content: longRuleText,
+      priority: 5,
+    });
+    createdRuleIds.push(rule.id);
+
+    const capturedObs = [];
+    let step = 0;
+    try {
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'READ_ONLY',
+              expanded_queries: ['split cap settlement'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          step += 1;
+          if (step === 1) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [{ tool_name: 'fetch_workspace_rules', args: { title_queries: ['Split Cap Settlement'] } }],
+            });
+          }
+          capturedObs.push(userPrompt);
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: { answer: 'Explained Option A and Option B.', citations: [] },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Should not hit fallback');
+        },
+      });
+      await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Check the split cap rule details.',
+        sessionId: `${testSessionPrefix}-fix01`,
+        selectedSources: { tables: ['products'], document_ids: [] },
+      });
+      assert.ok(capturedObs.length > 0);
+      assert.ok(capturedObs[0].includes('OPTION A (Split Cap Settlement)'), 'Must retain Option A past char 400');
+      assert.ok(capturedObs[0].includes('OPTION B (Treasury Manual EFT Override)'), 'Must retain Option B past char 400');
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+
+  it('Wave 2 (FIX-02): customer MAX_STEPS forced_termination fallback sanitizes internal table names and emails', async () => {
+    try {
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'READ_ONLY',
+              expanded_queries: ['order status'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [{
+              tool_name: 'run_sql_query',
+              args: { sql: `SELECT id, name, stock FROM products WHERE id = '${testProductRow.id}'` },
+            }],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Should not hit fallback');
+        },
+      });
+      const res = await generateWorkspaceCustomerReply({
+        workspace: { id: VELOURA_WS_ID },
+        customerMessage: 'Where is my order?',
+        customerContext: { customer_email: 'buyer@example.com' },
+        sessionId: `${testSessionPrefix}-fix02`,
+      });
+      assert.ok(!/backorders_dataset|supplier_purchase_orders|warehouse_inventory_batches/i.test(res.suggestion));
+      assert.ok(!res.suggestion.includes('Retrieved '), 'Customer fallback must not expose internal SQL row summary');
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+
+  it('Wave 2 (FIX-03): runIntentGate deterministically promotes imperative email prompts to ACTION while keeping lookups READ_ONLY', async () => {
+    try {
+      setAdapterOverrides({
+        callOpenAICompatible: async () =>
+          makeMockOpenAIResponse({
+            mode: 'READ_ONLY',
+            action_subtype: 'none',
+            expanded_queries: ['email clients'],
+            explicitly_requests_email: false,
+            explicit_rule_references: [],
+          }),
+        callGeminiFallback: async () => {
+          throw new Error('Should not hit fallback');
+        },
+      });
+
+      const promoted = await runIntentGate({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Send a confirmation email to all upgraded clients with their new credit limit.',
+        entity: 'user',
+        selectedSources: { tables: ['products'], document_ids: [] },
+      });
+      assert.equal(promoted.mode, 'ACTION');
+      assert.equal(promoted.explicitlyRequestsEmail, true);
+      assert.equal(promoted.actionSubtype, 'email_only');
+
+      const lookup = await runIntentGate({
+        businessId: VELOURA_WS_ID,
+        prompt: 'What is the warehouse hub lead email address?',
+        entity: 'user',
+        selectedSources: { tables: ['products'], document_ids: [] },
+      });
+      assert.equal(lookup.mode, 'READ_ONLY');
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+
+  it('Wave 2 (FIX-04): Turn 2 resolution NEVER returns CLARIFICATION_REQUIRED on MAX_STEPS (finalizes or throws TURN2_STAGING_FAILED)', async () => {
+    const { saveWorkflowState } = require('../src/services/operations/socraticWorkflowStore');
+    const wfId1 = crypto.randomUUID();
+    const wfId2 = crypto.randomUUID();
+    createdWorkflowIds.push(wfId1, wfId2);
+
+    const seedWorkflow = async (wfId) => {
+      await saveWorkflowState({
+        workflow_id: wfId,
+        business_id: VELOURA_WS_ID,
+        session_id: `${testSessionPrefix}-fix04-${wfId.slice(0, 4)}`,
+        status: 'CLARIFICATION_REQUIRED',
+        hitl_tier: 'clarification',
+        engine_version: 'v2',
+        prompt: 'Update test product stock by subtracting 5',
+        conflict_summary: 'Conflict detected',
+        socratic_questions: [{
+          question_id: 'q1',
+          question_text: 'Proceed?',
+          options: [{ option_id: 'opt_a', label: 'Proceed compliant', rule_interpretation: 'Deduct 5' }],
+        }],
+        selected_sources: { tables: ['products'], document_ids: [] },
+        working_set_snapshot: {
+          tables: {
+            products: {
+              primary_key_column: 'id',
+              active_rows: [{ id: testProductRow.id, summary: { name: testProductRow.name } }],
+              excluded_rows: [],
+            },
+          },
+          links: [],
+        },
+        observed_rows_by_table: { products: [testProductRow] },
+        observed_chunks: [],
+      });
+    };
+
+    try {
+      // 4a. Bounded finalization succeeds -> PREVIEW_READY
+      await seedWorkflow(wfId1);
+      let callCount = 0;
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              action_subtype: 'mutate_only',
+              expanded_queries: ['update stock'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          callCount += 1;
+          if (systemPrompt.includes('FINALIZATION PASS') || callCount >= 6) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [{
+                tool_name: 'stage_action_plan',
+                args: {
+                  mutations: [{
+                    table_name: 'products',
+                    operation: 'update',
+                    row_identifier: testProductRow.id,
+                    updates: { stock: { op: 'subtract', delta: 5 } },
+                  }],
+                  emails: [],
+                },
+              }],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [{
+              tool_name: 'request_clarification',
+              args: { conflict_summary: 'Loop attempt', affected_rows_count: 1, conflicting_rows_count: 1, socratic_questions: [] },
+            }],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Should not hit fallback');
+        },
+      });
+      const resolvedOk = await resolveSocraticWorkflow({
+        workflowId: wfId1,
+        selectedOptions: [{ question_id: 'q1', option_id: 'opt_a', label: 'Proceed compliant' }],
+        businessId: VELOURA_WS_ID,
+      });
+      assert.equal(resolvedOk.status, 'PREVIEW_READY');
+      assert.equal(Number(resolvedOk.mutations_preview[0].changes.stock.proposed), Number(testProductRow.stock) - 5);
+
+      // 4b. Bounded finalization fails -> throws TURN2_STAGING_FAILED (NEVER CLARIFICATION_REQUIRED)
+      await seedWorkflow(wfId2);
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              action_subtype: 'mutate_only',
+              expanded_queries: ['update stock'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [{
+              tool_name: 'request_clarification',
+              args: { conflict_summary: 'Still asking', affected_rows_count: 1, conflicting_rows_count: 1, socratic_questions: [] },
+            }],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Should not hit fallback');
+        },
+      });
+      await assert.rejects(
+        () => resolveSocraticWorkflow({
+          workflowId: wfId2,
+          selectedOptions: [{ question_id: 'q1', option_id: 'opt_a', label: 'Proceed compliant' }],
+          businessId: VELOURA_WS_ID,
+        }),
+        (err) => err.code === 'TURN2_STAGING_FAILED' && err.statusCode === 422
+      );
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+
+  it('Wave 2 (FIX-05): NOOP_UPDATE_REJECTED attaches live_current_values + candidate_rows and triggers corrective retry', async () => {
+    const capturedUserPrompts = [];
+    let stageAttempt = 0;
+    try {
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt, userPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              action_subtype: 'mutate_only',
+              expanded_queries: ['update stock'],
+              explicitly_requests_email: false,
+              explicit_rule_references: [],
+            });
+          }
+          stageAttempt += 1;
+          if (stageAttempt === 1) {
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [{
+                tool_name: 'run_sql_query',
+                args: { sql: `SELECT id, stock FROM products WHERE id = '${testProductRow.id}'` },
+              }],
+            });
+          }
+          if (stageAttempt === 2) {
+            // Intentional no-op update matching live stock
+            return makeMockOpenAIResponse({
+              action: 'call_tools',
+              tool_calls: [{
+                tool_name: 'stage_action_plan',
+                args: {
+                  mutations: [{
+                    table_name: 'products',
+                    operation: 'update',
+                    row_identifier: testProductRow.id,
+                    updates: { stock: Number(testProductRow.stock) },
+                  }],
+                  emails: [],
+                },
+              }],
+            });
+          }
+          capturedUserPrompts.push(userPrompt);
+          return makeMockOpenAIResponse({
+            action: 'call_tools',
+            tool_calls: [{
+              tool_name: 'stage_action_plan',
+              args: {
+                mutations: [{
+                  table_name: 'products',
+                  operation: 'update',
+                  row_identifier: testProductRow.id,
+                  updates: { stock: { op: 'subtract', delta: 3 } },
+                }],
+                emails: [],
+              },
+            }],
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Should not hit fallback');
+        },
+      });
+      const res = await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Update test product stock',
+        sessionId: `${testSessionPrefix}-fix05`,
+        selectedSources: { tables: ['products'], document_ids: [] },
+      });
+      createdWorkflowIds.push(res.workflow_id);
+      assert.equal(res.status, 'PREVIEW_READY');
+      assert.ok(capturedUserPrompts.length > 0);
+      assert.ok(capturedUserPrompts[0].includes('NOOP_UPDATE_REJECTED'));
+      assert.ok(capturedUserPrompts[0].includes('live_current_values'));
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
+
+  it('Wave 2 (FIX-06): email_only physically omits request_clarification from activeTools', async () => {
+    const capturedSystems = [];
+    try {
+      setAdapterOverrides({
+        callOpenAICompatible: async ({ systemPrompt }) => {
+          if (systemPrompt.includes('intent classifier')) {
+            return makeMockOpenAIResponse({
+              mode: 'ACTION',
+              action_subtype: 'email_only',
+              expanded_queries: ['email clients'],
+              explicitly_requests_email: true,
+              explicit_rule_references: [],
+            });
+          }
+          capturedSystems.push(systemPrompt);
+          return makeMockOpenAIResponse({
+            action: 'final_answer',
+            final_answer: { answer: 'No eligible rows found to email.', citations: [] },
+          });
+        },
+        callGeminiFallback: async () => {
+          throw new Error('Should not hit fallback');
+        },
+      });
+      await executeWorkspaceOperation({
+        businessId: VELOURA_WS_ID,
+        prompt: 'Email all upgraded clients with their new limit.',
+        sessionId: `${testSessionPrefix}-fix06`,
+        selectedSources: { tables: ['products'], document_ids: [] },
+      });
+      assert.ok(capturedSystems.length > 0);
+      assert.ok(capturedSystems[0].includes('stage_action_plan'));
+      assert.ok(
+        !capturedSystems[0].includes('"name":"request_clarification"') &&
+          !capturedSystems[0].includes('request_clarification:'),
+        'request_clarification tool definition must be omitted on email_only turns'
+      );
+      // Also verify via tool list JSON presence
+      assert.equal(
+        capturedSystems[0].includes('Pause with CLARIFICATION_REQUIRED when policy ambiguity'),
+        false,
+        'request_clarification tool description must not be in activeTools for email_only'
+      );
+    } finally {
+      setAdapterOverrides(null);
+    }
+  });
 });

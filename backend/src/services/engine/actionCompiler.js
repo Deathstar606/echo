@@ -217,6 +217,7 @@ async function compileActionPreview({
   }
 
   const mutationsPreview = [];
+  const skippedNoOps = [];
   const mutatedTablesSet = new Set();
   const allMissingColumnsSet = new Set();
   const opSet = new Set();
@@ -406,7 +407,26 @@ async function compileActionPreview({
         changes[col] = { current: currentSer, proposed: proposedSer };
       }
       if (!hasEffectiveChange) {
-        // Skip no-op updates (re-writing identical existing values)
+        // Record skipped no-op update with live DB values for self-correction diagnostics
+        const resolvedIdent =
+          liveRow[primaryKeyCol] !== undefined &&
+          liveRow[primaryKeyCol] !== null &&
+          String(liveRow[primaryKeyCol]).trim() !== ''
+            ? String(liveRow[primaryKeyCol]).trim()
+            : rowIdent;
+        const liveCurrentValues = {};
+        for (const col of Object.keys(changes)) {
+          liveCurrentValues[col] = changes[col].current;
+        }
+        skippedNoOps.push({
+          table_name: tableName,
+          primary_key_column: primaryKeyCol,
+          row_identifier: resolvedIdent,
+          attempted_updates: Object.fromEntries(
+            Object.entries(changes).map(([k, v]) => [k, v.proposed])
+          ),
+          live_current_values: liveCurrentValues,
+        });
         continue;
       }
     }
@@ -533,6 +553,44 @@ async function compileActionPreview({
       400
     );
     err.code = onlyNoOpUpdates ? 'NOOP_UPDATE_REJECTED' : 'EMPTY_COMPILED_PLAN';
+    if (onlyNoOpUpdates && skippedNoOps.length > 0) {
+      const candidateRows = [];
+      const seenTables = new Set();
+      for (const noop of skippedNoOps) {
+        if (seenTables.has(noop.table_name) || candidateRows.length >= 8) continue;
+        seenTables.add(noop.table_name);
+        try {
+          const ctx = await getTableCtx(noop.table_name);
+          const safeTbl = quoteIdentifier(ctx.tableName);
+          const firstEntry = Object.entries(noop.attempted_updates || {})[0];
+          if (firstEntry && ctx.colInfoMap.has(firstEntry[0])) {
+            const [col, val] = firstEntry;
+            const safeCol = quoteIdentifier(col);
+            const candRes = await query(
+              `SELECT * FROM ${safeTbl}
+               WHERE ${ctx.tenantPred} AND COALESCE(${safeCol}::text, '') <> $2
+               LIMIT 8;`,
+              [businessId, String(val ?? '')]
+            );
+            for (const row of candRes.rows || []) {
+              const ser = serializePreviewRow(row);
+              candidateRows.push({
+                table_name: ctx.tableName,
+                row_identifier: String(row[ctx.primaryKeyCol] ?? row.id ?? ''),
+                row_data: ser,
+              });
+              if (candidateRows.length >= 8) break;
+            }
+          }
+        } catch {
+          // Best-effort diagnostics only
+        }
+      }
+      err.details = {
+        skipped_noops: skippedNoOps,
+        candidate_rows: candidateRows,
+      };
+    }
     throw err;
   }
 

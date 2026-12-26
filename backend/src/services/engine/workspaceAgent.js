@@ -686,7 +686,11 @@ async function runWorkspaceAgent({
   const activeTools = allowActionTools
     ? [
         ...READ_TOOLS,
-        ...ACTION_TOOLS.filter((t) => !isTurn2Resolution || t.name !== 'request_clarification'),
+        ...ACTION_TOOLS.filter(
+          (t) =>
+            (!isTurn2Resolution && gate.actionSubtype !== 'email_only') ||
+            t.name !== 'request_clarification'
+        ),
       ]
     : [...READ_TOOLS];
 
@@ -732,7 +736,10 @@ async function runWorkspaceAgent({
     gate.allowedDocs.map((d) => String(d.doc_id || d.id || '').trim()).filter(Boolean)
   );
 
-  for (let step = 1; step <= effectiveMaxSteps; step += 1) {
+  let maxLoopSteps = effectiveMaxSteps;
+  let noopRecoveryUsed = false;
+
+  for (let step = 1; step <= maxLoopSteps; step += 1) {
     stepsExecuted = step;
 
     const selectedDocsLine =
@@ -762,7 +769,7 @@ async function runWorkspaceAgent({
         ? 'DOCUMENT INTAKE PRIORITY: Call fetch_doc_context with fetch_all_chunks=true on the selected manifest document(s) in Step 1, extract every requested record, and stage operation="create" rows via stage_action_plan.'
         : '',
       gate.actionSubtype === 'email_only'
-        ? 'EMAIL-ONLY REQUEST: Draft emails ONLY (mutations MUST be []). If RECENT COMMITTED MUTATIONS is listed in the working set, query PostgreSQL strictly for those exact row_ids and read their real email column — NEVER invent email addresses or include unrelated rows. If 0 rows were mutated/eligible, reply honestly via final_answer.'
+        ? 'EMAIL-ONLY REQUEST: Draft emails ONLY (mutations MUST be []). NEVER call request_clarification or re-open prior table-mutation policy conflicts on an email-only turn. If RECENT COMMITTED MUTATIONS is listed in the working set, query PostgreSQL strictly for those exact row_ids and read their real email column — NEVER invent email addresses or include unrelated rows. If 0 rows were mutated/eligible, reply honestly via final_answer.'
         : '',
       gate.actionSubtype === 'mutate_only'
         ? 'MUTATION-ONLY REQUEST: Stage table mutations ONLY (emails MUST be [] unless an active workspace rule mandates email notifications). Verify ALL math with SQL. MULTI-TABLE COMPLETENESS: When the request requires updating records across >=2 tables (e.g., both request/order/work-order status AND capacity/inventory/resource counters), include mutations for EVERY affected table in one stage_action_plan call.'
@@ -1162,7 +1169,7 @@ async function runWorkspaceAgent({
                   title: r.title,
                   rule_type: r.rule_type,
                   resolution_mode: r.resolution_mode,
-                  resolved_content: String(r.resolved_content || '').slice(0, 400),
+                  resolved_content: compactRuleText(r.resolved_content, 1800),
                 })),
               };
             } catch (err) {
@@ -1187,14 +1194,18 @@ async function runWorkspaceAgent({
       const args = termCall.args || {};
 
       if (termCall.tool_name === 'request_clarification') {
-        // Guard 2: Never re-ask Turn 1 clarification after user already selected an option in Turn 2
-        if (isTurn2Resolution) {
-          if (step < effectiveMaxSteps) {
+        // Guard 2 / FIX-06: Never re-ask Turn 1 clarification in Turn 2 OR re-open conflicts on email_only turns
+        if (isTurn2Resolution || gate.actionSubtype === 'email_only') {
+          if (step < maxLoopSteps) {
             stepObservations.push({
               step,
               results: [{
-                guard: 'CLARIFICATION_DISALLOWED_IN_TURN2',
-                message: 'The user has already resolved Turn 1 clarification. Do NOT call request_clarification again. Call stage_action_plan with the exact mutations/emails honoring the selected option.',
+                guard: isTurn2Resolution
+                  ? 'CLARIFICATION_DISALLOWED_IN_TURN2'
+                  : 'CLARIFICATION_DISALLOWED_EMAIL_ONLY',
+                message: isTurn2Resolution
+                  ? 'The user has already resolved Turn 1 clarification. Do NOT call request_clarification again. Call stage_action_plan with the exact mutations/emails honoring the selected option.'
+                  : 'This is an email-only turn. Do NOT call request_clarification or re-open mutation conflicts. Call stage_action_plan with mutations=[] and verified emails, or reply honestly via final_answer if 0 rows qualify.',
               }],
             });
             continue;
@@ -1367,18 +1378,26 @@ async function runWorkspaceAgent({
             sessionId: effectiveSessionId,
           });
         } catch (compileErr) {
+          const isNoOp = compileErr?.code === 'NOOP_UPDATE_REJECTED';
+          if (isNoOp && step >= maxLoopSteps && !noopRecoveryUsed) {
+            noopRecoveryUsed = true;
+            maxLoopSteps += 1;
+          }
           if (
             compileErr?.statusCode &&
             compileErr.statusCode < 500 &&
-            step < effectiveMaxSteps
+            step < maxLoopSteps
           ) {
             stepObservations.push({
               step,
               results: [{
-                guard: 'ACTION_COMPILE_ERROR',
+                guard: isNoOp ? 'NOOP_UPDATE_REJECTED' : 'ACTION_COMPILE_ERROR',
                 code: compileErr.code || 'VALIDATION_ERROR',
                 message: compileErr.message,
-                hint: 'Fix the invalid row_identifier (bare scalar only), column name, scalar numeric value (never objects like {current,proposed} or {$inc}), or empty plan and re-call stage_action_plan.',
+                ...(isNoOp && compileErr.details ? { live_diagnostics: compileErr.details } : {}),
+                hint: isNoOp
+                  ? 'Your previous update matched existing live DB values (no-op). Inspect live_diagnostics.skipped_noops and live_diagnostics.candidate_rows (or run_sql_query for pending/unprocessed rows) and re-call stage_action_plan with real state changes.'
+                  : 'Fix the invalid row_identifier (bare scalar only), column name, scalar numeric value (never objects like {current,proposed} or {$inc}), or empty plan and re-call stage_action_plan.',
               }],
             });
             continue;
@@ -1417,7 +1436,98 @@ async function runWorkspaceAgent({
     }
   }
 
-  // Force-termination safety: in ACTION mode surface structured clarification; otherwise concise read summary
+  // Force-termination safety:
+  // FIX-04: Turn 2 resolution MUST NEVER loop back into CLARIFICATION_REQUIRED.
+  // Run 1 bounded stage_action_plan-only finalization pass; if it still fails, throw TURN2_STAGING_FAILED.
+  if (allowActionTools && !unselectedHint && isTurn2Resolution) {
+    const finalizeTool = ACTION_TOOLS.filter((t) => t.name === 'stage_action_plan');
+    const finalizeBuilt = buildCacheOrderedPrompt({
+      entity: 'user',
+      toolDefinitions: finalizeTool,
+      tables: formatTablesForCachePrompt(gate.allowedTables),
+      joinHints: joinHintsLine,
+      workingSetText: formatWorkingSetForPrompt(workingSet, 400),
+      workspaceRules: buildWorkspaceRulesPayload(gate),
+      memoryTurns,
+      rrfChunks: observedChunks,
+      sqlObservations: stepObservations,
+      userPrompt: prompt,
+      extraInstruction: [
+        'FINALIZATION PASS (MANDATORY): Return action="call_tools" with exactly one stage_action_plan call honoring the selected Turn 1 option and observed rows.',
+        'Do NOT ask for clarification or return plain prose.',
+        resolutionContextNote ? `SOCRATIC TURN 2 RESOLUTION:\n${resolutionContextNote}` : '',
+        buildAnchoredWorkingSetDirective(workingSet),
+      ].filter(Boolean).join('\n\n'),
+    });
+
+    try {
+      const finRes = await invokeStructuredLLM({
+        promptBlocks: finalizeBuilt.blocks,
+        zodSchema: AgentStepSchema,
+        modelTier: 'reasoning',
+        stage: 'engine_turn2_finalize',
+        maxInputTokens: 3850,
+        temperature: 0,
+      });
+      const finCalls = Array.isArray(finRes.data?.tool_calls) ? finRes.data.tool_calls : [];
+      const stageCall = finCalls.find((tc) => tc.tool_name === 'stage_action_plan');
+      if (stageCall) {
+        const validated = validateStageActionPlanArgs(stageCall.args || {});
+        if (validated.ok && (validated.mutations.length > 0 || validated.emails.length > 0)) {
+          const verifiedFin = verifyCitations(
+            Array.isArray(validated.citations) && validated.citations.length > 0
+              ? validated.citations
+              : observedCitations,
+            observedChunks,
+            observedRowsFlat
+          );
+          const finCitations = verifiedFin.length > 0 ? verifiedFin : observedCitations.slice(0, 8);
+          const finPreview = await compileActionPreview({
+            businessId,
+            workflowId: resolutionWorkflowId || null,
+            workflowType: validated.workflow_type || null,
+            prompt,
+            mutations: validated.mutations,
+            emails: validated.emails,
+            citations: finCitations,
+            workingSet,
+            observedRowsByTable,
+            explicitlyRequestsEmail: gate.explicitlyRequestsEmail,
+            allowExcludedOverride,
+            sessionId: effectiveSessionId,
+          });
+          return {
+            ...finPreview,
+            telemetry: {
+              steps: stepsExecuted + 1,
+              latency_ms: Date.now() - startMs,
+              rules_mode: dynamicRulesMode,
+              mode: gate.mode,
+              hitl_tier: 'action_preview',
+              turn2_finalized: true,
+            },
+          };
+        }
+      }
+    } catch (finErr) {
+      const err = new AppError(
+        `Turn 2 resolution could not stage an action plan automatically: ${finErr.message}`,
+        422
+      );
+      err.code = 'TURN2_STAGING_FAILED';
+      err.cause = finErr;
+      throw err;
+    }
+
+    const failErr = new AppError(
+      'Turn 2 resolution could not stage an action plan after bounded finalization pass.',
+      422
+    );
+    failErr.code = 'TURN2_STAGING_FAILED';
+    throw failErr;
+  }
+
+  // Force-termination safety: in Turn 1 ACTION mode surface structured clarification; otherwise concise read summary
   if (allowActionTools && !unselectedHint) {
     const wfId = crypto.randomUUID();
     const conflictSummary =
@@ -1479,11 +1589,17 @@ async function runWorkspaceAgent({
     };
   }
 
-  const fallbackMessage = unselectedHint
-    ? `This request references unselected workspace source(s): ${(unselectedHint.tables || []).join(', ')}. Please enable them in Sources to continue.`
-    : observedRowsFlat.length > 0
-      ? `Retrieved ${observedRowsFlat.length} row(s) across ${Object.keys(observedRowsByTable).join(', ')}. Please refine your request for further action.`
-      : 'Completed analysis without modifying any data. Please provide a more specific instruction if you would like to take action.';
+  const rawFallbackMessage = isCustomer
+    ? 'I checked your request, but could not retrieve the complete details right now. Please share any additional order details or contact our support team for immediate assistance.'
+    : unselectedHint
+      ? `This request references unselected workspace source(s): ${(unselectedHint.tables || []).join(', ')}. Please enable them in Sources to continue.`
+      : observedRowsFlat.length > 0
+        ? `Retrieved ${observedRowsFlat.length} row(s) across ${Object.keys(observedRowsByTable).join(', ')}. Please refine your request for further action.`
+        : 'Completed analysis without modifying any data. Please provide a more specific instruction if you would like to take action.';
+
+  const fallbackMessage = isCustomer
+    ? sanitizeCustomerReply(rawFallbackMessage, gate.allTables, customerContext)
+    : rawFallbackMessage;
 
   return {
     status: 'CONVERSATIONAL',
