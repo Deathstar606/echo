@@ -30,6 +30,7 @@ const {
 const {
   extractCanonicalRowIdentifier,
   unwrapScalarMutationValue,
+  resolveRelativeNumericMutationValue,
 } = require('./engineHelpers');
 
 const SYSTEM_COLUMNS = new Set([
@@ -380,11 +381,20 @@ async function compileActionPreview({
         if (!colInfoMap.has(col)) {
           throw new AppError(`Column "${col}" does not exist on table "${tableName}".`, 400);
         }
+        const colInfo = colInfoMap.get(col);
         const colDef = schema?.columns?.[col] || { type: 'string' };
+        const typeStr = `${colInfo?.data_type || ''} ${colInfo?.udt_name || ''} ${colDef?.type || ''}`.toLowerCase();
+        const isInteger = /\b(?:smallint|integer|bigint|int2|int4|int8|serial|bigserial)\b/.test(typeStr);
+        const isNumeric = isInteger || /\b(?:numeric|decimal|real|double|float|number|int)\b/.test(typeStr);
+        const relResolved = resolveRelativeNumericMutationValue(col, rawVal, liveRow[col], {
+          isNumeric,
+          isInteger,
+        });
+        const candidateVal = relResolved.matched ? relResolved.value : rawVal;
         const unwrappedVal =
-          rawVal === null
+          candidateVal === null
             ? null
-            : unwrapScalarMutationValue(col, rawVal, isJsonbColumn(colInfoMap.get(col), colDef));
+            : unwrapScalarMutationValue(col, candidateVal, isJsonbColumn(colInfo, colDef));
         const coercedVal =
           unwrappedVal === null ? null : coerceValueForColumn(colDef, col, unwrappedVal);
         const currentSer = serializePreviewValue(liveRow[col]);

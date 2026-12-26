@@ -284,7 +284,7 @@ async function callOpenAICompatible({
   userPrompt = '',
   expectJson = false,
   jsonSchema = null, // Reserved for future schema-strict endpoints; we enforce via prompt + Zod
-  temperature = 0.1,
+  temperature = 0,
   maxTokens = 2048,
   timeoutMs = env.llmTimeoutMs || 18000,
 }) {
@@ -336,7 +336,7 @@ async function callOpenAICompatible({
       : 2048;
   const resolvedTemperature = Number.isFinite(Number(temperature))
     ? Number(temperature)
-    : 0.1;
+    : 0;
   const resolvedTimeoutMs =
     Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
       ? Math.round(Number(timeoutMs))
@@ -540,7 +540,7 @@ async function callGeminiFallback({
   expectJson = false,
   jsonSchema = null,
   schemaHint = null,
-  temperature = 0.1,
+  temperature = 0,
   maxTokens = 2048,
   timeoutMs = env.llmTimeoutMs || 18000,
   thinkingBudget = 0,

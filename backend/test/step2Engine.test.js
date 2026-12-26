@@ -1660,4 +1660,140 @@ describe('Step 2 Clean 5-File Engine Verification Suite (Live PostgreSQL)', () =
       setAdapterOverrides(null);
     }
   });
+
+  it('Wave 1a: enforceTokenBudget enforces hard <=4200 ceiling while preserving system, schema, active PKs, and user prompt', () => {
+    const { DEFAULT_HARD_CEILING_TOKENS } = require('../src/services/llm/tokenBudgetService');
+    const schemaHeader = 'TABLE orders (pk=order_id): cols=[order_id, amount, status]';
+    const bigBlocks = [
+      { id: 'sys', role: 'static', kind: 'system', protected: true, content: 'SYS_MARKER '.repeat(30) },
+      { id: 'tools', role: 'static', kind: 'tools', protected: true, content: 'TOOLS_MARKER' },
+      { id: 'meta', role: 'static', kind: 'table_metadata', protected: true, content: schemaHeader },
+      { id: 'samples', role: 'dynamic', kind: 'table_samples', protected: false, content: 'SAMPLE '.repeat(400) },
+      {
+        id: 'chunks',
+        role: 'dynamic',
+        kind: 'rrf_chunks',
+        protected: false,
+        items: Array.from({ length: 8 }, (_, idx) => ({
+          chunk_id: `c-${idx}`,
+          filename: `doc-${idx}.pdf`,
+          locator: `Page ${idx + 1}`,
+          isReferencedDocument: idx < 2,
+          raw_text: `CLAUSE_${idx} `.repeat(300),
+        })),
+        render: (items) => items.map((c) => `[${c.chunk_id}] ${c.raw_text}`).join('\n'),
+      },
+      {
+        id: 'memory',
+        role: 'dynamic',
+        kind: 'memory',
+        protected: false,
+        items: Array.from({ length: 6 }, (_, idx) => `TURN_${idx}: ` + 'history '.repeat(80)),
+        render: (items) => items.join('\n'),
+      },
+      {
+        id: 'rules',
+        role: 'dynamic',
+        kind: 'workspace_rules',
+        protected: false,
+        items: [
+          { title: 'Primary Policy', rule_type: 'document', resolved_content: 'PRIMARY '.repeat(350) },
+          { title: 'Low Priority Policy', rule_type: 'document', resolved_content: 'LOW '.repeat(350) },
+        ],
+        render: (items) =>
+          items.map((r) => `- [${r.title}]: ${String(r.resolved_content).slice(0, r._maxChars || 1800)}`).join('\n'),
+      },
+      {
+        id: 'sql',
+        role: 'dynamic',
+        kind: 'sql_rows',
+        protected: false,
+        items: [
+          { step: 1, results: [{ tool_name: 'run_sql_query', ok: true, tables_used: ['orders'], row_count: 20, rows: Array.from({ length: 20 }, (_, i) => ({ order_id: `OLD-${i}`, note: 'x'.repeat(150) })) }] },
+          { step: 2, results: [{ tool_name: 'run_sql_query', ok: true, tables_used: ['orders'], row_count: 15, rows: Array.from({ length: 15 }, (_, i) => ({ order_id: `NEW-${i}`, status: 'Pending', amount: 100 + i, note: 'y'.repeat(150) })) }] },
+          { step: 3, results: [{ tool_name: 'run_sql_query', ok: true, guard: 'KEEP_GUARD', message: 'latest guard' }] },
+        ],
+        render: (items) => JSON.stringify(items),
+      },
+      { id: 'ws', role: 'dynamic', kind: 'working_set', protected: false, content: 'ACTIVE PK: ORD-ANCHOR-1, ORD-ANCHOR-2' },
+      { id: 'user', role: 'dynamic', kind: 'user_prompt', protected: true, content: 'USER_PROMPT_MARKER: update orders' },
+    ];
+
+    const res = enforceTokenBudget(bigBlocks, 4800);
+    assert.equal(DEFAULT_HARD_CEILING_TOKENS, 4200);
+    assert.ok(
+      res.estimatedTokens <= 4200,
+      `Expected <=4200 estimated tokens, got ${res.estimatedTokens}`
+    );
+    assert.ok(res.systemPrompt.includes('SYS_MARKER'));
+    assert.ok(res.systemPrompt.includes('TOOLS_MARKER'));
+    assert.ok(res.systemPrompt.includes(schemaHeader));
+    assert.ok(res.userPrompt.includes('ORD-ANCHOR-1'));
+    assert.ok(res.userPrompt.includes('USER_PROMPT_MARKER'));
+    assert.ok(res.trimLog.some((l) => l.includes('1-line summaries')));
+  });
+
+  it('Wave 1b: actionCompiler evaluates relative numeric ops deterministically against live before rows', async () => {
+    const startPrice = Number(testProductRow.price);
+    const startStock = Number(testProductRow.stock);
+
+    const preview = await compileActionPreview({
+      businessId: VELOURA_WS_ID,
+      prompt: 'Apply relative price and stock adjustments',
+      mutations: [
+        {
+          table_name: 'products',
+          operation: 'update',
+          row_identifier: testProductRow.id,
+          updates: {
+            price: { op: 'multiply', factor: 1.25 },
+            stock: { op: 'subtract', delta: 10 },
+          },
+        },
+      ],
+      sessionId: `${testSessionPrefix}-rel-math`,
+    });
+    createdWorkflowIds.push(preview.workflow_id);
+    assert.equal(preview.mutations_preview.length, 1);
+    const ch = preview.mutations_preview[0].changes;
+    assert.equal(Number(ch.price.proposed), Math.round(startPrice * 1.25 * 100) / 100);
+    assert.equal(Number(ch.stock.proposed), startStock - 10);
+
+    // Safe string forms ("*1.25" / "-10")
+    const previewStr = await compileActionPreview({
+      businessId: VELOURA_WS_ID,
+      prompt: 'Apply string relative adjustments',
+      mutations: [
+        {
+          table_name: 'products',
+          operation: 'update',
+          row_identifier: testProductRow.id,
+          updates: {
+            price: '*1.25',
+            stock: '-10',
+          },
+        },
+      ],
+      sessionId: `${testSessionPrefix}-rel-math-str`,
+    });
+    createdWorkflowIds.push(previewStr.workflow_id);
+    assert.equal(Number(previewStr.mutations_preview[0].changes.price.proposed), Math.round(startPrice * 1.25 * 100) / 100);
+    assert.equal(Number(previewStr.mutations_preview[0].changes.stock.proposed), startStock - 10);
+  });
+
+  it('Wave 1c: buildAnchoredWorkingSetDirective emits exact active PK IN (...) anchors for Turn 2+', () => {
+    const { buildAnchoredWorkingSetDirective } = require('../src/services/engine/workingSetStore');
+    const directive = buildAnchoredWorkingSetDirective({
+      tables: {
+        orders: {
+          primary_key_column: 'order_id',
+          active_rows: [{ id: 'ORD-101', summary: {} }, { id: "ORD-102'A", summary: {} }],
+          excluded_rows: [{ id: 'ORD-999', reason: 'excluded' }],
+        },
+      },
+      links: [],
+    });
+    assert.ok(directive.includes("WHERE order_id IN ('ORD-101', 'ORD-102''A')"));
+    assert.ok(!directive.includes('ORD-999'), 'Excluded rows must not appear in anchored active PK list');
+  });
 });

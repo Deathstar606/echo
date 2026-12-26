@@ -1,4 +1,5 @@
 const DEFAULT_MAX_INPUT_TOKENS = 4500;
+const DEFAULT_HARD_CEILING_TOKENS = 4200;
 
 const TOKEN_ALLOCATION_GUIDE = Object.freeze({
   systemAndTools: 600,
@@ -23,10 +24,40 @@ const KEY_OR_CORE_FIELD_PATTERN =
 function estimateTokens(text) {
   const clean = String(text || '');
   if (!clean.trim()) return 0;
-  // Dense JSON / symbol-heavy schemas tokenize closer to ~2.6 chars/token on Qwen/OSS BPE tokenizers.
-  const punctMatches = clean.match(/[{}\[\]":,_]/g);
-  const ratio = punctMatches && punctMatches.length / clean.length > 0.12 ? 2.6 : 3.1;
+  // Dense JSON / pipe-tables / UUIDs / symbol-heavy schemas tokenize closer to ~2.4 chars/token on Qwen/OSS/Gemini BPE tokenizers.
+  const denseMatches = clean.match(/[{}\[\]":,_|0-9]/g);
+  const ratio = denseMatches && denseMatches.length / clean.length > 0.12 ? 2.4 : 2.8;
   return Math.ceil(clean.length / ratio);
+}
+
+function summarizeObservationToOneLine(item) {
+  if (!item || typeof item !== 'object') return item;
+  const results = Array.isArray(item.results) ? item.results : [];
+  if (results.length === 0) return item;
+  const parts = results.map((r) => {
+    if (!r || typeof r !== 'object') return String(r || '');
+    const tool = r.tool_name || r.guard || 'tool';
+    const tables = Array.isArray(r.tables_used) && r.tables_used.length > 0
+      ? r.tables_used.join('+')
+      : '';
+    const rowCount = Number.isFinite(Number(r.row_count))
+      ? Number(r.row_count)
+      : Array.isArray(r.rows)
+        ? r.rows.length
+        : Array.isArray(r.chunks)
+          ? r.chunks.length
+          : null;
+    const status = r.ok === false ? `err:${String(r.error || r.code || 'failed').slice(0, 60)}` : 'ok';
+    return `${tool}${rowCount !== null ? `:${rowCount}` : ''}${tables ? `(${tables})` : ''}[${status}]`;
+  });
+  return {
+    step: item.step,
+    results: [{
+      tool_name: 'step_summary',
+      ok: true,
+      summary: `[Step ${item.step ?? '?'}] ${parts.join('; ')}`,
+    }],
+  };
 }
 
 function renderBlockText(block) {
@@ -257,10 +288,13 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
       : { maxTokens: maxInputTokensOrOptions };
   const maxInputTokens = opts.maxTokens;
   const priorityTokens = normalizePriorityTokens(opts.priorityTokens || []);
-  const limit =
+  const requestedLimit =
     Number.isFinite(Number(maxInputTokens)) && Number(maxInputTokens) > 0
       ? Number(maxInputTokens)
       : DEFAULT_MAX_INPUT_TOKENS;
+  const limit = opts.disableHardCeiling
+    ? requestedLimit
+    : Math.min(requestedLimit, DEFAULT_HARD_CEILING_TOKENS);
 
   const workingBlocks = (Array.isArray(promptBlocks) ? promptBlocks : []).map((b) => ({
     ...b,
@@ -272,7 +306,7 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
   let measured = measureBlocks(workingBlocks);
 
   // Stage 0: Drop unprotected table_samples first before touching chunks, memory, or SQL rows.
-  const sampleTrimThreshold = Math.min(limit, 3900);
+  const sampleTrimThreshold = Math.min(limit, 3800);
   if (measured.estimatedTokens > sampleTrimThreshold) {
     const sampleBlock = workingBlocks.find((b) => b.kind === 'table_samples' && !b.protected);
     if (sampleBlock && (sampleBlock.content || (Array.isArray(sampleBlock.items) && sampleBlock.items.length > 0))) {
@@ -281,6 +315,43 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
       trimmed = true;
       trimLog.push('Dropped table_samples block');
       measured = measureBlocks(workingBlocks);
+    }
+  }
+
+  // Stage 1a: Compact older step observations into 1-line summaries BEFORE touching the latest real SQL data or latest guard/error.
+  if (measured.estimatedTokens > limit) {
+    const sqlBlock = workingBlocks.find((b) => b.kind === 'sql_rows' && !b.protected);
+    if (sqlBlock && Array.isArray(sqlBlock.items) && sqlBlock.items.length > 1) {
+      const hasRealData = (it) =>
+        Array.isArray(it?.results) &&
+        it.results.some(
+          (r) =>
+            r &&
+            r.ok === true &&
+            (r.tool_name === 'query_tables_with_lookup' ||
+              (Array.isArray(r.rows) && r.rows.length > 0) ||
+              r.cross_table_evaluation)
+        );
+      let lastDataIdx = -1;
+      for (let i = sqlBlock.items.length - 1; i >= 0; i -= 1) {
+        if (hasRealData(sqlBlock.items[i])) {
+          lastDataIdx = i;
+          break;
+        }
+      }
+      const lastIdx = sqlBlock.items.length - 1;
+      let compactedCount = 0;
+      for (let i = 0; i < sqlBlock.items.length; i += 1) {
+        if (i === lastIdx || i === lastDataIdx) continue;
+        if (sqlBlock.items[i]?.results?.[0]?.tool_name === 'step_summary') continue;
+        sqlBlock.items[i] = summarizeObservationToOneLine(sqlBlock.items[i]);
+        compactedCount += 1;
+      }
+      if (compactedCount > 0) {
+        trimmed = true;
+        trimLog.push(`Compacted ${compactedCount} older step observation(s) to 1-line summaries`);
+        measured = measureBlocks(workingBlocks);
+      }
     }
   }
 
@@ -447,15 +518,15 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
   if (measured.estimatedTokens > limit) {
     const rulesBlock = workingBlocks.find((b) => b.kind === 'workspace_rules' && !b.protected);
     if (rulesBlock && Array.isArray(rulesBlock.items) && rulesBlock.items.length > 0) {
-      for (const capChars of [1400, 1000, 720, 480]) {
+      for (const capChars of [1400, 1000, 680, 440, 320]) {
         if (measured.estimatedTokens <= limit) break;
         rulesBlock.items = rulesBlock.items.map((r, idx) => {
           if (!r || typeof r !== 'object') return r;
           const rawLen = String(r.resolved_content || '').length;
-          if (r.rule_type === 'text' && rawLen <= 420) {
+          if (r.rule_type === 'text' && rawLen <= 420 && capChars >= 440) {
             return { ...r, _maxChars: 420 };
           }
-          const effectiveCap = idx === 0 && capChars >= 480 ? Math.min(1800, capChars + 300) : capChars;
+          const effectiveCap = idx === 0 && capChars >= 440 ? Math.min(1800, capChars + 300) : capChars;
           return { ...r, _maxChars: effectiveCap };
         });
         trimmed = true;
@@ -574,16 +645,16 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
     }
   }
 
-  // Stage 4: Hard safety trim on sql_rows AND referenced document chunks if still exceeding cap
+  // Stage 4: Hard safety trim on sql_rows, referenced document chunks, memory, and working_set summaries if still exceeding cap
   if (measured.estimatedTokens > limit) {
     const chunkBlock = workingBlocks.find((b) => b.kind === 'rrf_chunks' && !b.protected);
     if (chunkBlock && Array.isArray(chunkBlock.items) && chunkBlock.items.length > 0) {
-      const caps = limit >= 2500 ? [900] : [650, 450, 300];
+      const caps = [900, 650, 450, 300, 200];
       for (const maxLen of caps) {
         if (measured.estimatedTokens <= limit) break;
         chunkBlock.items = chunkBlock.items.map((c) => {
           const next = { ...c };
-          const effectiveCap = next.isReferencedDocument && limit >= 2500 ? Math.max(900, maxLen) : maxLen;
+          const effectiveCap = maxLen;
           if (typeof next.raw_text === 'string' && next.raw_text.length > effectiveCap) {
             next.raw_text = next.raw_text.slice(0, effectiveCap);
           } else if (typeof next.text === 'string' && next.text.length > effectiveCap) {
@@ -595,17 +666,23 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
         trimLog.push(`Hard-compacted rrf_chunks (incl. referenced docs) to <=${maxLen} chars`);
         measured = measureBlocks(workingBlocks);
       }
-      while (measured.estimatedTokens > limit && chunkBlock.items.length > 4) {
-        const dropIdx =
-          limit >= 2500
-            ? chunkBlock.items.findIndex((c) => !c?.isReferencedDocument)
-            : 0;
-        if (dropIdx < 0) break;
-        chunkBlock.items.splice(dropIdx, 1);
+      while (measured.estimatedTokens > limit && chunkBlock.items.length > 2) {
+        const dropIdx = chunkBlock.items.findIndex((c) => !c?.isReferencedDocument);
+        const removeAt = dropIdx >= 0 ? dropIdx : 0;
+        chunkBlock.items.splice(removeAt, 1);
         trimmed = true;
-        trimLog.push('Hard-dropped excess lowest-priority non-referenced chunk above 4 to satisfy budget ceiling');
+        trimLog.push('Hard-dropped excess lowest-priority chunk to satisfy hard ceiling');
         measured = measureBlocks(workingBlocks);
       }
+    }
+  }
+  if (measured.estimatedTokens > limit) {
+    const memBlock = workingBlocks.find((b) => b.kind === 'memory' && !b.protected);
+    if (memBlock && Array.isArray(memBlock.items) && memBlock.items.length > 0) {
+      memBlock.items = [];
+      trimmed = true;
+      trimLog.push('Dropped remaining memory block to satisfy hard ceiling');
+      measured = measureBlocks(workingBlocks);
     }
   }
   if (measured.estimatedTokens > limit) {
@@ -656,8 +733,10 @@ function enforceTokenBudget(promptBlocks, maxInputTokensOrOptions = DEFAULT_MAX_
 
 module.exports = {
   DEFAULT_MAX_INPUT_TOKENS,
+  DEFAULT_HARD_CEILING_TOKENS,
   TOKEN_ALLOCATION_GUIDE,
   estimateTokens,
   enforceTokenBudget,
   compactSqlRowObject,
+  summarizeObservationToOneLine,
 };

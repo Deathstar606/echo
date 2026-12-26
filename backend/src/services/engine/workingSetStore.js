@@ -449,12 +449,38 @@ function validateMutationsAgainstWorkingSet(
   };
 }
 
+/**
+ * Builds an explicit PK-anchoring SQL directive for Turn 2+ queries whenever the
+ * working set has active rows, preventing silent pivoting to a different row batch.
+ */
+function buildAnchoredWorkingSetDirective(workingSet, maxIdsPerTable = 40) {
+  const ws = normalizeWorkingSetState(workingSet);
+  const lines = [];
+  for (const [tbl, data] of Object.entries(ws.tables)) {
+    const ids = (Array.isArray(data?.active_rows) ? data.active_rows : [])
+      .map((r) => String(r?.id ?? '').trim())
+      .filter(Boolean);
+    if (ids.length === 0) continue;
+    const pkCol = data.primary_key_column || 'id';
+    const shown = ids.slice(0, maxIdsPerTable);
+    const quoted = shown.map((id) => `'${id.replace(/'/g, "''")}'`).join(', ');
+    const more = ids.length > maxIdsPerTable ? ` /* +${ids.length - maxIdsPerTable} more */` : '';
+    lines.push(`- ${tbl} (pk=${pkCol}, count=${ids.length}): WHERE ${pkCol} IN (${quoted})${more}`);
+  }
+  if (lines.length === 0) return '';
+  return [
+    'ANCHORED WORKING-SET PKs (MUST constrain narrowing/mutation SQL with WHERE <pk> IN (...) unless user explicitly requests a brand-new scope):',
+    ...lines,
+  ].join('\n');
+}
+
 module.exports = {
   createEmptyWorkingSet,
   loadWorkingSet,
   saveWorkingSet,
   updateWorkingSet,
   formatWorkingSetForPrompt,
+  buildAnchoredWorkingSetDirective,
   buildWorkingSetSummary,
   validateMutationsAgainstWorkingSet,
 };

@@ -3,6 +3,7 @@ const { invokeLLM } = require('./llmGatewayService');
 const { formatSchemaInstructionForPrompt } = require('./providerAdapters');
 const {
   DEFAULT_MAX_INPUT_TOKENS,
+  DEFAULT_HARD_CEILING_TOKENS,
   enforceTokenBudget,
   estimateTokens,
 } = require('./tokenBudgetService');
@@ -116,6 +117,7 @@ async function callUnderlyingProvider({
   thinkingBudget,
   timeoutMs,
   maxTokens = null,
+  temperature = 0,
   providerFn,
   isRepair = false,
   excludeCandidates = [],
@@ -129,6 +131,7 @@ async function callUnderlyingProvider({
       schemaHint,
       modelTier,
       stage,
+      temperature,
       isRepair,
     });
     return {
@@ -153,7 +156,7 @@ async function callUnderlyingProvider({
     userPrompt,
     expectJson: true,
     jsonSchema: jsonSchema || null,
-    temperature: 0.1,
+    temperature: Number.isFinite(Number(temperature)) ? Number(temperature) : 0,
     maxTokens: maxTokens || undefined,
     operationName: isRepair ? `${effectiveStage}_repair` : effectiveStage,
     timeoutMs: timeoutMs || undefined,
@@ -237,6 +240,7 @@ async function invokeStructuredLLM({
   thinkingBudget = null,
   timeoutMs = null,
   maxTokens = null,
+  temperature = 0,
   providerFn = null,
 }) {
   if (!zodSchema || typeof zodSchema.safeParse !== 'function') {
@@ -269,9 +273,15 @@ async function invokeStructuredLLM({
 
   const schemaHint = jsonSchema ? null : buildZodSchemaHint(zodSchema);
   const schemaInstruction = formatSchemaInstructionForPrompt(jsonSchema || schemaHint);
-  // Reserve exact schema instruction overhead + 80 tokens for chat framing/tokenizer variance
-  const schemaOverheadTokens = estimateTokens(schemaInstruction) + (schemaInstruction ? 80 : 0);
-  const effectiveBudgetCap = Math.max(1600, maxInputTokens - schemaOverheadTokens);
+  // Reserve exact schema instruction overhead + 120 tokens for chat framing/JSON-mode variance
+  const schemaOverheadTokens = estimateTokens(schemaInstruction) + (schemaInstruction ? 120 : 0);
+  const cappedMaxInput = Math.min(
+    Number.isFinite(Number(maxInputTokens)) && Number(maxInputTokens) > 0
+      ? Number(maxInputTokens)
+      : DEFAULT_HARD_CEILING_TOKENS,
+    DEFAULT_HARD_CEILING_TOKENS
+  );
+  const effectiveBudgetCap = Math.max(1400, cappedMaxInput - schemaOverheadTokens);
 
   const budgeted = enforceTokenBudget(blocks, {
     maxTokens: effectiveBudgetCap,
@@ -297,6 +307,7 @@ async function invokeStructuredLLM({
       thinkingBudget,
       timeoutMs,
       maxTokens,
+      temperature,
       providerFn,
       isRepair: false,
     });

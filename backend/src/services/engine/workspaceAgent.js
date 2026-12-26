@@ -23,6 +23,7 @@ const {
   loadWorkingSet,
   updateWorkingSet,
   formatWorkingSetForPrompt,
+  buildAnchoredWorkingSetDirective,
   buildWorkingSetSummary,
 } = require('./workingSetStore');
 const { runIntentGate } = require('./intentGate');
@@ -278,7 +279,7 @@ const ACTION_TOOLS = [
       'Stage a Stage 1 PREVIEW_READY action plan for table CRUD (create/update/delete) and optional email drafts. Never executes SQL writes or sends emails directly.',
     args_schema: {
       mutations:
-        'Array<{ table_name, operation: "create"|"update"|"delete", row_identifier?, updates?, row_data?, reason?, source_locator? }>',
+        'Array<{ table_name, operation: "create"|"update"|"delete", row_identifier?, updates?: Record<string, scalar | { op: "multiply", factor, round? } | { op: "add"|"subtract", delta, round? } | "+10"|"-10"|"*1.25">, row_data?, reason?, source_locator? }>',
       emails:
         'optional Array<{ recipient_email, customer_identifier?, subject, body, applied_rule?, row_identifier?, outcome_type? }>',
       workflow_type: 'optional "socratic_b2b" | "document_table_sync"',
@@ -770,8 +771,9 @@ async function runWorkspaceAgent({
         ? 'CLARIFICATION DIRECTIVE: Surface policy conflicts/options BEFORE staging writes. Call request_clarification (never reply in plain prose or stage writes prematurely).'
         : '',
       allowActionTools
-        ? 'ACTION MODE RULE: Never summarize mutations, emails, or policy conflicts in plain prose final_answer. Finish via stage_action_plan (bare scalar row_identifier; final scalar values for numeric columns) or request_clarification. POLICY-MANDATED PAUSE: If any active Workspace Rule mandates pausing for manager/user approval, decision options (e.g., Option A/B), or clarification before closing/billing/applying conflicting records, you MUST invoke request_clarification (NOT stage_action_plan) presenting those exact options. SQL-FIRST MATH: Always compute exact post-action values in PostgreSQL SELECT (e.g., stock - qty AS new_stock, ROUND(limit * 1.25, 2) AS new_limit) and copy those exact SQL results into stage_action_plan — NEVER do mental math. Verify EVERY qualifying row in SQL and include ALL of them.'
+        ? 'ACTION MODE RULE: Never summarize mutations, emails, or policy conflicts in plain prose final_answer. Finish via stage_action_plan (bare scalar row_identifier) or request_clarification. POLICY-MANDATED PAUSE: If any active Workspace Rule mandates pausing for manager/user approval, decision options (e.g., Option A/B), or clarification before closing/billing/applying conflicting records, you MUST invoke request_clarification (NOT stage_action_plan) presenting those exact options. RELATIVE MATH (ZERO MENTAL ARITHMETIC): For relative numeric updates, ALWAYS pass structured ops ({ "op": "multiply", "factor": 1.25 } or { "op": "add"|"subtract", "delta": 10 }) or safe strings ("*1.25", "+10", "-10") — the server evaluates them deterministically against live PostgreSQL values with zero row-shift errors. Verify EVERY qualifying row in SQL and include ALL of them.'
         : '',
+      !isCustomer ? buildAnchoredWorkingSetDirective(workingSet) : '',
       resolutionContextNote ? `SOCRATIC TURN 2 RESOLUTION:\n${resolutionContextNote}` : '',
     ].filter(Boolean);
 
@@ -801,7 +803,8 @@ async function runWorkspaceAgent({
       zodSchema: AgentStepSchema,
       modelTier: 'reasoning',
       stage: `engine_step_${step}`,
-      maxInputTokens: gate.requiresDocumentIntake ? 4250 : 3650,
+      maxInputTokens: gate.requiresDocumentIntake ? 4200 : 3650,
+      temperature: 0,
     });
 
     const parsed = stepRes.data;

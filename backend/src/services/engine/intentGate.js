@@ -275,6 +275,7 @@ async function runIntentGate({
     modelTier: 'fast',
     stage: 'intent_gate',
     maxInputTokens: 3500,
+    temperature: 0,
   });
 
   const data = gateResult.data || {};

@@ -257,9 +257,93 @@ function validateStageActionPlanArgs(rawArgs = {}) {
   };
 }
 
+const RELATIVE_STRING_OP_RE = /^([+\-*])\s*(\d+(?:\.\d+)?)$/;
+
+/**
+ * Evaluates structured relative numeric mutation expressions against the live
+ * PostgreSQL `beforeValue` so the LLM never performs error-prone mental arithmetic.
+ *
+ * Supported forms:
+ * - Object: { op: 'multiply', factor: number, round?: number }
+ *           { op: 'add', delta: number, round?: number }
+ *           { op: 'subtract', delta: number, round?: number }
+ * - Safe numeric string (only when isNumeric === true): "+10", "-10", "*1.25"
+ *
+ * @returns {{ matched: boolean, value: any }}
+ */
+function resolveRelativeNumericMutationValue(
+  colName,
+  rawValue,
+  beforeValue,
+  { isNumeric = false, isInteger = false } = {}
+) {
+  let op = null;
+  let operand = null;
+  let explicitRound = null;
+
+  if (rawValue && typeof rawValue === 'object' && !Array.isArray(rawValue) && !(rawValue instanceof Date)) {
+    const rawOp = typeof rawValue.op === 'string' ? rawValue.op.trim().toLowerCase() : '';
+    if (['multiply', 'add', 'subtract'].includes(rawOp)) {
+      op = rawOp;
+      operand = rawOp === 'multiply' ? Number(rawValue.factor) : Number(rawValue.delta);
+      if (Number.isInteger(rawValue.round)) {
+        explicitRound = Math.max(0, Math.min(6, rawValue.round));
+      }
+    }
+  } else if (isNumeric && typeof rawValue === 'string') {
+    const match = rawValue.trim().match(RELATIVE_STRING_OP_RE);
+    if (match) {
+      op = match[1] === '*' ? 'multiply' : match[1] === '+' ? 'add' : 'subtract';
+      operand = Number(match[2]);
+    }
+  }
+
+  if (!op) {
+    return { matched: false, value: rawValue };
+  }
+
+  if (!Number.isFinite(operand)) {
+    const err = new AppError(
+      `Invalid relative numeric operand for column "${colName}": ${JSON.stringify(rawValue).slice(0, 80)}.`,
+      400
+    );
+    err.code = 'INVALID_RELATIVE_EXPRESSION';
+    throw err;
+  }
+
+  const base = Number(beforeValue);
+  if (beforeValue === null || beforeValue === undefined || beforeValue === '' || !Number.isFinite(base)) {
+    const err = new AppError(
+      `Cannot apply relative "${op}" to column "${colName}" because live base value (${JSON.stringify(beforeValue)}) is not numeric.`,
+      400
+    );
+    err.code = 'INVALID_RELATIVE_EXPRESSION';
+    throw err;
+  }
+
+  const rawResult =
+    op === 'multiply' ? base * operand : op === 'add' ? base + operand : base - operand;
+  if (!Number.isFinite(rawResult)) {
+    const err = new AppError(
+      `Relative "${op}" produced a non-finite result for column "${colName}".`,
+      400
+    );
+    err.code = 'INVALID_RELATIVE_EXPRESSION';
+    throw err;
+  }
+
+  const decimals = explicitRound !== null ? explicitRound : isInteger ? 0 : 2;
+  const scale = 10 ** decimals;
+  return {
+    matched: true,
+    value: Math.round((rawResult + Number.EPSILON) * scale) / scale,
+  };
+}
+
 module.exports = {
   extractCanonicalRowIdentifier,
   unwrapScalarMutationValue,
+  resolveRelativeNumericMutationValue,
   dedupeObservedRows,
   validateStageActionPlanArgs,
 };
