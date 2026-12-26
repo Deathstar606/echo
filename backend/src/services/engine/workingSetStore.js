@@ -469,7 +469,7 @@ function buildAnchoredWorkingSetDirective(workingSet, maxIdsPerTable = 40) {
   }
   if (lines.length === 0) return '';
   return [
-    'ANCHORED WORKING-SET PKs (MUST constrain narrowing/mutation SQL with WHERE <pk> IN (...) unless user explicitly requests a brand-new scope):',
+    'ANCHORED WORKING-SET PKs (When acting strictly on the previously returned subset — e.g. "those rows", "the approved ones" — constrain SQL with WHERE <pk> IN (...). When the prompt specifies a broader table-wide condition — e.g. "all rows with zero overdue balance" — query ALL qualifying rows in PostgreSQL instead of over-restricting to prior subset):',
     ...lines,
   ].join('\n');
 }

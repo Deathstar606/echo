@@ -779,7 +779,9 @@ async function runWorkspaceAgent({
         : '',
       allowActionTools
         ? 'ACTION MODE RULE: Never summarize mutations, emails, or policy conflicts in plain prose final_answer. Finish via stage_action_plan (bare scalar row_identifier) or request_clarification. POLICY-MANDATED PAUSE: If any active Workspace Rule mandates pausing for manager/user approval, decision options (e.g., Option A/B), or clarification before closing/billing/applying conflicting records, you MUST invoke request_clarification (NOT stage_action_plan) presenting those exact options. RELATIVE MATH (ZERO MENTAL ARITHMETIC): For relative numeric updates, ALWAYS pass structured ops ({ "op": "multiply", "factor": 1.25 } or { "op": "add"|"subtract", "delta": 10 }) or safe strings ("*1.25", "+10", "-10") — the server evaluates them deterministically against live PostgreSQL values with zero row-shift errors. Verify EVERY qualifying row in SQL and include ALL of them.'
-        : '',
+        : !isCustomer
+          ? 'ID CITATION RULE: In final_answer, ALWAYS include the exact primary-key identifier(s) (e.g., order ID, account ID, batch code, SKU) for every matched record you summarize, and quote ALL named policy options verbatim (e.g., Option A and Option B).'
+          : '',
       !isCustomer ? buildAnchoredWorkingSetDirective(workingSet) : '',
       resolutionContextNote ? `SOCRATIC TURN 2 RESOLUTION:\n${resolutionContextNote}` : '',
     ].filter(Boolean);
@@ -1527,8 +1529,8 @@ async function runWorkspaceAgent({
     throw failErr;
   }
 
-  // Force-termination safety: in Turn 1 ACTION mode surface structured clarification; otherwise concise read summary
-  if (allowActionTools && !unselectedHint) {
+  // Force-termination safety: in Turn 1 ACTION mode (except email_only) surface structured clarification
+  if (allowActionTools && !unselectedHint && gate.actionSubtype !== 'email_only') {
     const wfId = crypto.randomUUID();
     const conflictSummary =
       observedRowsFlat.length > 0
@@ -1587,6 +1589,72 @@ async function runWorkspaceAgent({
         forced_termination: true,
       },
     };
+  }
+
+  // Bounded READ_ONLY / customer synthesis pass when MAX_STEPS hit after gathering live observations
+  if (
+    !allowActionTools &&
+    !unselectedHint &&
+    (observedRowsFlat.length > 0 || observedChunks.length > 0)
+  ) {
+    try {
+      const readFinBuilt = buildCacheOrderedPrompt({
+        entity: isCustomer ? 'customer' : 'user',
+        toolDefinitions: [],
+        tables: formatTablesForCachePrompt(gate.allowedTables),
+        joinHints: joinHintsLine,
+        workingSetText: formatWorkingSetForPrompt(workingSet, 300),
+        workspaceRules: buildWorkspaceRulesPayload(gate),
+        memoryTurns,
+        rrfChunks: observedChunks,
+        sqlObservations: stepObservations,
+        userPrompt: prompt,
+        extraInstruction: [
+          'FINAL SYNTHESIS PASS: Return action="final_answer" ONLY using the observed SQL rows and document chunks above. Do NOT call any tools.',
+          isCustomer
+            ? 'CUSTOMER PRIVACY: Answer strictly for the requesting customer. NEVER reveal internal table names, raw SQL column names, internal staff emails, or any other customer PII.'
+            : 'Include exact primary-key identifiers for every matched record.',
+          isCustomer && customerContext && Object.keys(customerContext).length > 0
+            ? `CUSTOMER CONTEXT: ${JSON.stringify(customerContext)}`
+            : '',
+        ].filter(Boolean).join('\n\n'),
+      });
+      const readFinRes = await invokeStructuredLLM({
+        promptBlocks: readFinBuilt.blocks,
+        zodSchema: AgentStepSchema,
+        modelTier: 'reasoning',
+        stage: 'engine_read_finalize',
+        maxInputTokens: 3850,
+        temperature: 0,
+      });
+      const ansRaw = String(readFinRes.data?.final_answer?.answer || '').trim();
+      if (ansRaw) {
+        const finalAnswer = isCustomer
+          ? sanitizeCustomerReply(ansRaw, gate.allTables, customerContext)
+          : ansRaw;
+        return {
+          status: 'CONVERSATIONAL',
+          conversational: true,
+          intent: isCustomer ? 'customer_reply' : 'cross_source_read',
+          message: finalAnswer,
+          answer: finalAnswer,
+          citations: observedCitations.slice(0, 6),
+          matched_row_ids: observedHighlightedRows.map((h) => h.row_identifier),
+          highlighted_rows: observedHighlightedRows,
+          rows: observedRowsFlat,
+          working_set: buildWorkingSetSummary(workingSet, unselectedHint),
+          telemetry: {
+            steps: stepsExecuted + 1,
+            latency_ms: Date.now() - startMs,
+            rules_mode: dynamicRulesMode,
+            mode: gate.mode,
+            read_finalized: true,
+          },
+        };
+      }
+    } catch {
+      // Fall through cleanly to sanitized fallback below
+    }
   }
 
   const rawFallbackMessage = isCustomer
