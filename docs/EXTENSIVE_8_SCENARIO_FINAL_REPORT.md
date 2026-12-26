@@ -215,41 +215,216 @@ Verified live against Aiven PostgreSQL immediately after the sweep:
 | `BLIND-8 / T3` | FAIL | FAIL | `SAME_CAUSE_SAME_OUTCOME` | `CONVERSATIONAL` (4 / false) | `CONVERSATIONAL` (3 / false) | Fixed `ORD-2026-*` IDs; **still missed Option B** (`.slice(0, 400)` truncation!) + harness typo |
 | `BLIND-8 / T4` | FAIL | FAIL | `DIFFERENT_CAUSE_DIFFERENT_OUTCOME` | `CLARIF->RES->CLARIF` (1 / false) | `CLARIF->RES->PREV->EXEC` (2 / false) | **All 5 real assertions PASSED** (`Processed (Split: 10,000 bKash, 1,800 Bank Transfer)`); only harness typo failed! |
 
-### 7.3 Explicit SAME vs. DIFFERENT Root-Cause Breakdown
+### 7.3 Explicit SAME vs. DIFFERENT Summary Index
 
-1. **`WS5-RBS / T2` & `WS5-RBS / T3` — `SAME_CAUSE_SAME_OUTCOME` (100% Deterministic Architecture Bug)**
-   - **Why SAME:** Under **two completely different reasoning providers** (Run 1: Cloudflare `@cf/openai/gpt-oss-120b`; Run 2: Gemini `3.5-flash-lite` / `3.1-flash-lite`), both turns looped `CLARIFICATION_REQUIRED -> RESOLVED -> CLARIFICATION_REQUIRED` and failed the **exact same assertions** (`WS5-RBS / T2`: all 7 assertions, `Pending`, `38/26` stock; `WS5-RBS / T3`: `0` emails).
-   - **Exact Cause:** `resolveSocraticWorkflow` ([workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1559-L1645)) re-enters `runWorkspaceAgent` without locking out `CLARIFICATION_REQUIRED`, so when `MAX_STEPS` hits without `stage_action_plan` (`workspaceAgent.js:1456-1476`), Turn 2 drops straight back into the generic `q_proceed` clarification prompt.
-2. **`BLIND-8-CUSTOMER-BKASH / T3` — `SAME_CAUSE_SAME_OUTCOME` (NEW Deterministic Truncation Bug Discovered!)**
-   - **Why SAME:** Both Run 1 and Run 2 returned `mentionsCap: true, mentionsOptionA: true, mentionsOptionB: false` (Run 2 *did* fix `identifies_high_value_bkash_orders`, listing `ORD-2026-1022, ORD-2026-1013, ORD-2026-1024`).
-   - **Exact Cause (NEW Discovery):** Live PG inspection confirmed `SOP-REV-802` Chunk 11 (`859` chars) contains **both** Option A (`Split Cap Settlement`) and Option B (`Treasury Manual EFT Override`) verbatim — **but** [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1162) hard-truncates `fetch_workspace_rules` tool output to **`String(r.resolved_content || '').slice(0, 400)`**! Character 400 slices right in the middle of *"ORD-2026-1022 a"*, **completely deleting Option A's and Option B's definitions** before the LLM ever sees them. *(Plus the harness typo at `extensive_6ws_test_suite.js:321-331` reading `t.initial?.telemetry?.rules_mode` instead of `t.initial?.rules_mode`.)*
-   - Note also: `compactRuleText` ([workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L39-L49), `L349`) head-slices forced document rules to `2,000` chars when `fetchRulesByIdsOrTitles` ([workspaceRulesService.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/rules/workspaceRulesService.js#L294-L308)) returns `6` joined chunks (`9,020` chars total doc length).
-3. **`WS4-MED / T2` — `SAME_CAUSE_DIFFERENT_OUTCOME` (Same Missing Retry Loop, Earlier Trigger)**
-   - **Why SAME cause / DIFFERENT trigger:** Both runs threw HTTP `400 NOOP_UPDATE_REJECTED` ([actionCompiler.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/actionCompiler.js#L514-L527)) because no corrective observation loop wraps `compileActionPreview` errors inside `runWorkspaceAgent` / `resolveSocraticWorkflow`. In Run 1, the error fired on Turn 2 (`resolveSocraticWorkflow`, `2` no-op updates, `146.6s`); in Run 2, Gemini emitted `1` no-op update directly on Turn 1 (`executeWorkspaceOperation`, `14.0s`), crashing immediately without pausing for clarification.
-4. **`WS3-WHOL / T2` — `SAME_CAUSE_DIFFERENT_OUTCOME` (Subset Under-Emission + Row-Shift Math Error)**
-   - **Why SAME cause / DIFFERENT outcome:** Both runs failed `eligible_accounts_upgraded` (`expected: 10`), upgrading only a small subset (`2` in R1 under Cloudflare; `4` in R2 under Gemini). However, Run 2 **additionally** failed `exact_25pct_increase_math` because Gemini shifted adjacent accounts' `credit_limit` bases when computing `× 1.25`: `ACC-1006` (`12,000 -> 18,750`, i.e., `15,000 × 1.25`) and `ACC-1011` (`5,600 -> 25,000`, i.e., `20,000 × 1.25`), while updating `ACC-1004`/`ACC-1009` tier without changing their credit limits.
-5. **`WS3-WHOL / T3` — `NEW_FAILURE_ON_RETEST` (Provider Variance Exposing `RC-2`)**
-   - **Why DIFFERENT:** Passed in Run 1 (`PREVIEW_READY -> EXECUTED` in `5` steps under Cloudflare); failed in Run 2 (`CLARIFICATION_REQUIRED -> RESOLVED -> CLARIFICATION_REQUIRED` under Gemini `3.1-flash-lite`, `11` failovers). Same underlying missing Turn-2 lock in `resolveSocraticWorkflow` ([workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1559-L1645)).
-6. **`WS4-MED / T3` — `NEW_FAILURE_ON_RETEST` (Direct Cascade from `WS4-MED / T2`)**
-   - **Why DIFFERENT:** Passed in Run 1 (`PREVIEW_READY -> EXECUTED` after T2 paused); failed in Run 2 because T2 crashed on Turn 1 leaving `workingSet.recent_committed_mutations` empty. The model responded *"No confirmation emails were drafted because there are no approved transfer requests in the current working set."*, which matched `allowTruthfulEmptyEmailExit` ([workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L810-L814)) — an expected guard firing accurately on empty upstream state.
-7. **`BLIND-8-CUSTOMER-BKASH / T4` — `DIFFERENT_CAUSE_DIFFERENT_OUTCOME` (Real Execution Fixed; Only Harness Typo Failed!)**
-   - **Why DIFFERENT:** In Run 1 (Cloudflare), Turn 2 looped `CLARIFICATION_REQUIRED -> RESOLVED -> CLARIFICATION_REQUIRED` (`RC-2`). In Run 2 (Gemini `3.1-flash-lite`), **100% of real functional assertions PASSED**: paused in `CLARIFICATION_REQUIRED`, resolved to `PREVIEW_READY`, committed `EXECUTED`, updated `ORD-2026-1024` `Refund_Status` to `"Processed (Split: 10,000 bKash, 1,800 Bank Transfer)"`, left `0` other orders mutated, and emailed strictly `["tasfia.r@example.com"]`. Only `rules_mode_force_injected` failed due to the harness typo reading `t.initial?.telemetry?.rules_mode` instead of `t.initial?.rules_mode` ([extensive_6ws_test_suite.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/tests/extensive_6ws_test_suite.js#L321-L331)).
-8. **`WS2-COM / T3`, `WS6A-APEX / T3`, `BLIND-8-CUSTOMER-BKASH / T1` — `PASSED_ON_RETEST` (Non-Deterministic / Provider-Sensitive — Latent Code Bugs Remain Live!)**
-   - **`WS2-COM / T3`:** Passed under Gemini/Groq (`0` stray emails vs. `2` under Cloudflare).
-   - **`WS6A-APEX / T3`:** Passed because `gpt-oss-20b` classified the prompt as `ACTION` instead of `READ_ONLY` — the deterministic `EMAIL_VERB_RE` promotion guard in [intentGate.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/intentGate.js#L285-L295) is still missing.
-   - **`BLIND-8-CUSTOMER-BKASH / T1`:** Passed because the agent finished in `3` steps instead of hitting `MAX_STEPS=5` — the unsanitized `forced_termination` fallback at [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1479-L1483) is still unguarded and **will** leak internal table names whenever a customer turn hits `MAX_STEPS`.
+| Turn ID | R1 → R2 | Classification | Primary Mechanism | Surgical Fix ID(s) |
+| --- | :---: | --- | --- | --- |
+| `WS5-RBS / T2` | FAIL → FAIL | `SAME_CAUSE_SAME_OUTCOME` | Deterministic Turn-2 `CLARIFICATION_REQUIRED` loop across both CF & Gemini (identical 7 failed assertions) | `FIX-04` |
+| `WS5-RBS / T3` | FAIL → FAIL | `SAME_CAUSE_SAME_OUTCOME` | Deterministic Turn-2 `CLARIFICATION_REQUIRED` loop across both CF & Gemini (identical 2 failed assertions) | `FIX-04` |
+| `BLIND-8-CUSTOMER-BKASH / T3` | FAIL → FAIL | `SAME_CAUSE_SAME_OUTCOME` | Deterministic `.slice(0, 400)` truncation of `fetch_workspace_rules` deleting Option A/B + harness `rules_mode` typo | `FIX-01`, `FIX-08` |
+| `WS3-WHOL / T2` | FAIL → FAIL | `SAME_CAUSE_DIFFERENT_OUTCOME` | Unanchored T1→T2 working set (`24` vs `13`) + soft `SQL-FIRST MATH` prompt + no server-side arithmetic verification (`ACC-1006`/`ACC-1011` row shift) | `FIX-07` |
+| `WS3-WHOL / T3` | PASS → FAIL | `NEW_FAILURE_ON_RETEST` | `request_clarification` exposed on `email_only` + `force_injected` arrears rules + no Turn-2 `MAX_STEPS` lock | `FIX-04`, `FIX-06` |
+| `WS4-MED / T2` | FAIL → FAIL | `SAME_CAUSE_DIFFERENT_OUTCOME` | Unhandled `NOOP_UPDATE_REJECTED` re-thrown at `step === effectiveMaxSteps` (fired T2 in R1 vs T1 in R2); generic `hint` omits live DB values | `FIX-05` |
+| `WS4-MED / T3` | PASS → FAIL | `NEW_FAILURE_ON_RETEST` | Direct cascade from `WS4-MED / T2` Turn-1 abort (`recent_committed_mutations = []`) hitting `allowTruthfulEmptyEmailExit` | `FIX-05` |
+| `BLIND-8-CUSTOMER-BKASH / T4` | FAIL → FAIL | `DIFFERENT_CAUSE_DIFFERENT_OUTCOME` | R1 hallucinated `B-501` batch-swap SOP + Turn-2 loop; R2 **passed all 5 real assertions** — only harness typo failed | `FIX-04`, `FIX-08` |
+| `WS2-COM / T3` | FAIL → PASS | `PASSED_ON_RETEST` | Provider-sensitive (`0` stray emails under Gemini/Groq vs `2` under CF) | — |
+| `WS6A-APEX / T3` | FAIL → PASS | `PASSED_ON_RETEST` | `gpt-oss-20b` flipped `READ_ONLY -> ACTION`; missing deterministic `EMAIL_VERB_RE` promotion guard | `FIX-03` |
+| `BLIND-8-CUSTOMER-BKASH / T1` | FAIL → PASS | `PASSED_ON_RETEST` | Finished in `3` steps (bypassed `MAX_STEPS=5`); unsanitized customer `fallbackMessage` remains live | `FIX-02` |
 
 ---
 
-## 8. Recommended Next Course of Action
+## 8. Surgical Codebase Divergence Map (All 5 Divergent Turns + 3 Static P0 Defects)
 
-Execute one focused, surgical **Phase A Stabilization Patch** (zero domain hardcoding, strictly fixing the deterministic engine bugs proven across Run 1 + Run 2), followed by unit tests and a targeted retest of the 6 previously failing scenarios:
+> **Systemic Trigger:** In Run 1, `cloudflare:@cf/openai/gpt-oss-120b` handled `87 / 168` calls (`51.8%`). In Run 2, Cloudflare returned HTTP `429` (`10,000` daily neuron cap), shifting `70 / 122` reasoning calls (`57.4%`) to Google Gemini (`gemini-3.1-flash-lite`: `47`, `gemini-3.5-flash-lite`: `19`, `gemini-3-flash-preview`: `4`). Every divergent turn traces directly to an unguarded seam exposed by this provider shift.
 
-1. **P0 — Fix `fetch_workspace_rules` 400-char truncation (`BLIND-8 T3`, any large SOP):** Raise/replace `.slice(0, 400)` at [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1162) with chunk-aware compaction (`<= 1,800` chars per rule or top-matched chunk excerpts preserving Option A/B clauses cleanly within the token budget).
-2. **P0 — Sanitize `forced_termination` fallback for customer persona (`BLIND-8 T1`):** Wrap `fallbackMessage` at [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1479-L1483) in `sanitizeCustomerReply(fallbackMessage, gate.allTables, customerContext)` whenever `isCustomer === true` so `MAX_STEPS` exits can never leak internal table names.
-3. **P0 — Deterministic `EMAIL_VERB_RE` promotion (`WS6A-APEX T3`):** In [intentGate.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/intentGate.js#L285-L295), promote `mode` to `'ACTION'` (`email_only` / `mutate_and_email`) whenever `!isCustomer && EMAIL_VERB_RE.test(cleanPrompt)` (mirroring `governanceDeferral`), eliminating fast-tier `READ_ONLY` flips on draft/send email requests.
-4. **P1 — Hard Turn-2 convergence lock (`WS5-RBS T2/T3`, `WS3-WHOL T3`, `BLIND-8 T4`):** In `resolveSocraticWorkflow` ([workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1559-L1645)), forbid re-emitting `CLARIFICATION_REQUIRED` when `resolutionWorkflowId` is set — run 1 bounded `stage_action_plan`-only retry pass (with full working set + selected options) or return a clear terminal error instead of looping `CLARIFICATION_REQUIRED -> CLARIFICATION_REQUIRED`.
-5. **P1 — Feed `NOOP_UPDATE_REJECTED` back as a retryable tool observation (`WS4-MED T2` -> unblocks `T3`):** Catch `NOOP_UPDATE_REJECTED` ([actionCompiler.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/actionCompiler.js#L514-L527)) inside `runWorkspaceAgent`'s `stage_action_plan` handler and return it as a structured tool observation listing live DB values so the agent corrects its filter/target row instead of crashing Turn 1/Turn 2.
-6. **P1 — Eliminate LLM-side arithmetic & row-shift errors (`WS3-WHOL T2`):** Add a generic numeric-formula verification hint/check (or compute bulk relative updates like `col * 1.25` via SQL read-back `SELECT pk, col, ROUND(col * 1.25) AS proposed_col`) inside the prompt instructions so models never copy another row's base value, and tighten `enforceTokenBudget` so peak Cloudflare/Gemini calls (`6,848–7,093` tokens) stay `<= 4,500`.
-7. **P2 — Fix test-harness `rules_mode` assertion path:** Update `BLIND-8-CUSTOMER-BKASH` T3/T4 in [extensive_6ws_test_suite.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/tests/extensive_6ws_test_suite.js) to read `t.initial?.rules_mode` instead of `t.initial?.telemetry?.rules_mode`.
-8. **Verification Gate:** Run `npm run typecheck --prefix backend`, `npm test --prefix backend`, add unit tests for P0 #1–#3 and P1 #4–#5, then run `--only=WS2-COM,WS3-WHOL,WS4-MED,WS5-RBS,WS6A-APEX,BLIND-8-CUSTOMER-BKASH` followed by one final clean 8/8 sweep.
+### 8.1 Divergent Turn `WS3-WHOL / T2` — `SAME_CAUSE_DIFFERENT_OUTCOME`
+- **Run 1 (`cloudflare:@cf/openai/gpt-oss-120b`):** T1 working set = `24` rows. T2 paused in `CLARIFICATION_REQUIRED` (`5` steps) framing *"4 accounts that have zero overdue balance"*, then Turn 2 staged `2 / 10` eligible accounts (`ACC-1001: 8000 -> 10000`, `ACC-1006: 12000 -> 15000`) — exact `+25%` math, severe subset under-emission.
+- **Run 2 (`gemini:gemini-3.1-flash-lite`):** T1 working set = `13` rows. T2 paused in `1` step, pivoting onto the `6`-account Q4 VIP Brief Silver-to-Gold batch (`4` clean + `2` arrears) inside `force_injected` rules. Turn 2 upgraded `4 / 10` clean accounts (plus `2` tier-only) **and introduced cross-row value-shift math errors**:
+  - `ACC-1006`: `12000 -> 18750` (computed `15000 * 1.25` — shifted from another row's `credit_limit`)
+  - `ACC-1011`: `5600 -> 25000` (computed `20000 * 1.25` — shifted from another row's `credit_limit`)
+- **Surgical Code Anchors:**
+  - [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L773) — `SQL-FIRST MATH` is a soft natural-language prompt directive; no tool-level enforcement prevents the LLM from typing mental-math numbers into `stage_action_plan`.
+  - [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L349) — `force_injected` rules inject the Q4 VIP Brief batch alongside unrelated zero-overdue upgrade instructions.
+  - [actionCompiler.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/actionCompiler.js#L151-L527) — accepts raw LLM-typed numeric values with zero cross-check against SQL-computed post-action values (`ROUND(col * factor, 2)`).
+
+### 8.2 Divergent Turn `WS3-WHOL / T3` — `NEW_FAILURE_ON_RETEST`
+- **Run 1 (`cloudflare:@cf/openai/gpt-oss-120b` + `groq:qwen/qwen3.8-27b`):** Went directly `PREVIEW_READY -> EXECUTED` (`5` steps, `2` emails sent).
+- **Run 2 (`gemini:gemini-3.1-flash-lite` + `gemini:gemini-3.5-flash-lite`):** On an `email_only` request (*"Email all wholesale accounts whose credit limit was upgraded..."*), Gemini got distracted by `force_injected` arrears rules and re-asked T2's Silver-to-Gold upgrade conflict via `request_clarification`. Turn 2 (`resolveSocraticWorkflow`) exhausted all `6` steps (`forced=true`, `11` failovers) and dropped back into `CLARIFICATION_REQUIRED` (`0` emails).
+- **Surgical Code Anchors:**
+  - [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L685-L690) — `activeTools` strips `request_clarification` when `isTurn2Resolution` is true, **but does NOT strip it when `gate.actionSubtype === 'email_only'`**.
+  - [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1456-L1475) — `MAX_STEPS` fallback unconditionally returns `status: 'CLARIFICATION_REQUIRED'` without checking `isTurn2Resolution`.
+  - [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1559-L1645) — `resolveSocraticWorkflow` lacks a hard convergence lock when `resolutionWorkflowId` is set.
+
+### 8.3 Divergent Turn `WS4-MED / T2` — `SAME_CAUSE_DIFFERENT_OUTCOME`
+- **Run 1 (`cloudflare` / `qwen` / `gemini-3-flash` / `llama-3.3`):** Turn 1 hit `MAX_STEPS=6` (`forced=true`, `58.2s`) -> `CLARIFICATION_REQUIRED` (`q_proceed`). Turn 2 staged `2` no-op updates -> threw HTTP `400 NOOP_UPDATE_REJECTED` (`146.6s`).
+- **Run 2 (`groq:qwen/qwen3.8-27b` + `gemini:gemini-3.1-flash-lite`):** Called `stage_action_plan` directly on Turn 1 with `1` no-op update -> repeated until `step === effectiveMaxSteps` -> threw HTTP `400 NOOP_UPDATE_REJECTED` directly on Turn 1 (`14.0s`, `stages=[]`, `rules_mode=undefined`).
+- **Surgical Code Anchors:**
+  - [actionCompiler.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/actionCompiler.js#L514-L527) — throws `AppError(..., 400)` with `err.code = 'NOOP_UPDATE_REJECTED'`.
+  - [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1352-L1384) — catches `< 500` compile errors only when `step < effectiveMaxSteps` (`L1370`), returns a generic `hint` (`L1378`) that **omits actual live DB row values / pending keys**, and re-throws `compileErr` (`L1383`) on the final step, aborting the entire turn.
+
+### 8.4 Divergent Turn `WS4-MED / T3` — `NEW_FAILURE_ON_RETEST`
+- **Run 1 (`cloudflare:@cf/openai/gpt-oss-120b`):** Inherited `6` working-set rows from T1+T2; hit `MAX_STEPS` -> `CLARIFICATION_REQUIRED` -> `resolveSocraticWorkflow` -> emailed `2` physicians (`EXECUTED`).
+- **Run 2 (`gemini:gemini-3.5-flash-lite` + `groq:openai/gpt-oss-120b`):** Because T2 aborted on Turn 1 (`L1383`), `workingSet.recent_committed_mutations` stayed empty and `0` transfers were approved. Groq truthfully answered *"No confirmation emails were drafted because there are no approved transfer requests in the current working set."*
+- **Surgical Code Anchors:**
+  - [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L809-L817) — `allowTruthfulEmptyEmailExit` permitted the accurate prose exit on empty upstream state caused by T2's unhandled `NOOP_UPDATE_REJECTED` abort (`L1383`). *(Groq's behavior here was actually safer than R1 Cloudflare emailing physicians with `0` committed DB approvals.)*
+
+### 8.5 Divergent Turn `BLIND-8-CUSTOMER-BKASH / T4` — `DIFFERENT_CAUSE_DIFFERENT_OUTCOME`
+- **Run 1 (`cloudflare:@cf/openai/gpt-oss-120b`):** Turn 1 (`1` step) skipped querying `ORD-2026-1024` and hallucinated the wrong SOP option (`option_1: "Execute B-501 Replacement Swap + Expedited Shipping & Preserve refund"`). Turn 2 burned `5` steps (`forced=true`) trying to resolve a batch swap on a cash-refund request and fell back to `CLARIFICATION_REQUIRED` (`0` mutations, `0` emails).
+- **Run 2 (`groq:qwen/qwen3.8-27b` + `gemini:gemini-3.1-flash-lite`):** Turn 1 (`2` steps) grounded on `ORD-2026-1024` (`11,500 BDT`) and emitted the exact bKash split-cap options (`split_payout` vs `full_bank_transfer`). Turn 2 resolved in `1` step -> `PREVIEW_READY` -> `EXECUTED`, updated `ORD-2026-1024` `Refund_Status` to `"Processed (Split: 10,000 bKash, 1,800 Bank Transfer)"`, left `0` other orders mutated, and emailed strictly `["tasfia.r@example.com"]`. **All 5 real backend assertions PASSED.**
+- **Surgical Code Anchors:**
+  - [extensive_6ws_test_suite.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/tests/extensive_6ws_test_suite.js#L321-L331) — `compactResponse()` flattens `res.telemetry?.rules_mode` to `rules_mode`.
+  - [extensive_6ws_test_suite.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/tests/extensive_6ws_test_suite.js#L1970) & [L2036](file:///c:/Users/USER/Desktop/Development/Echo/backend/tests/extensive_6ws_test_suite.js#L2036) — `BLIND-8` T3 & T4 read `t.initial?.telemetry?.rules_mode` (always `undefined`) instead of `t.initial?.rules_mode`.
+  - [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1456-L1475) — Turn-2 `MAX_STEPS` fallback loop hit in R1.
+
+### 8.6 Static P0 Defect Anchors (Non-Divergent / Latent)
+- **`FIX-01` — Rule Truncation (`BLIND-8 / T3`):** [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1162) hard-slices `fetch_workspace_rules` output via `String(r.resolved_content || '').slice(0, 400)`. `SOP-REV-802` Chunk 11 (`859` chars) is cut mid-word before Option A & Option B (`Treasury Manual EFT Override`). Related head-slice: [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L39-L49) (`compactRuleText`, `L349`, `2,000`-char cap over `6` joined chunks from [workspaceRulesService.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/rules/workspaceRulesService.js#L294-L308)).
+- **`FIX-02` — Unsanitized Customer Fallback (`BLIND-8 / T1`):** [workspaceAgent.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/workspaceAgent.js#L1479-L1483) returns `fallbackMessage` directly without calling `sanitizeCustomerReply(fallbackMessage, gate.allTables, customerContext)` (unlike normal exit at `L842-L843`), leaking underscore table names (`warehouse_inventory_batches`) whenever a customer turn hits `MAX_STEPS`.
+- **`FIX-03` — Missing `EMAIL_VERB_RE` Promotion (`WS6A-APEX / T3`):** [intentGate.js](file:///c:/Users/USER/Desktop/Development/Echo/backend/src/services/engine/intentGate.js#L285-L295) checks `EMAIL_VERB_RE` only *after* `mode === 'ACTION'` is already set (`L295`), allowing fast-tier models to emit `READ_ONLY` for draft/send email requests.
+
+---
+
+## 9. Preferred Next Course of Action & Machine-Readable Gemini Handoff
+
+### 9.1 Execution Sequence (Zero Hardcoding, ~120–160 Net LOC)
+1. **Batch 1 — Deterministic P0 Guards** (`FIX-01`, `FIX-02`, `FIX-03`): eliminate `.slice(0, 400)` truncation, sanitize customer `forced_termination` fallback, and add deterministic `EMAIL_VERB_RE` -> `ACTION` promotion.
+2. **Batch 2 — Multi-Provider Convergence & Arithmetic Hardening** (`FIX-04`, `FIX-05`, `FIX-06`, `FIX-07`): lock Turn 2 out of `CLARIFICATION_REQUIRED` fallback, turn `NOOP_UPDATE_REJECTED` into a live-row-annotated tool observation (preventing fatal abort on final step), strip `request_clarification` / add drafting directive on `email_only`, mandate/verify SQL-computed relative math, and tighten `enforceTokenBudget` so peak failover payloads stay `<= 4,500` tokens.
+3. **Batch 3 — Harness Fix & Verification Gate** (`FIX-08`): patch `BLIND-8` T3/T4 assertions (`t.initial?.rules_mode`), run `npm run typecheck --prefix backend` and `npm test --prefix backend` (plus new unit tests covering `FIX-01`–`FIX-05`), retest `--only=WS3-WHOL,WS4-MED,WS5-RBS,BLIND-8-CUSTOMER-BKASH`, then run one final clean `8/8` sweep on `architecture-revamp` before considering any PR.
+
+### 9.2 Machine-Readable Gemini Handoff Payload (`JSON`)
+
+```json
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-26T04:53:00Z",
+  "repo": "Echo",
+  "branch": "architecture-revamp",
+  "merge_to_main": false,
+  "base_commit_tested": "697f6dc",
+  "report_commit_prior": "39e1d48",
+  "run_comparison": {
+    "run_1": {
+      "trace_file": "extensive_8ws_blind2_results.json",
+      "scope": "8 scenarios / 24 turns",
+      "scenarios_passed": 2,
+      "turns_passed_raw": 15,
+      "llm_calls_ok": "168/168",
+      "exhausted_calls": 0,
+      "failovers": 125,
+      "avg_input_tokens": 3237,
+      "max_input_tokens": 7093,
+      "cached_tokens": 14764,
+      "dominant_reasoning_model": "cloudflare:@cf/openai/gpt-oss-120b (87/168)",
+      "db_diffs": 0,
+      "leftovers": { "socratic_workflows": 0, "workspace_working_sets": 0, "workspace_turn_memory": 0 }
+    },
+    "run_2": {
+      "trace_file": "extensive_6_failed_retest_results.json",
+      "scope": "6 previously failed scenarios / 19 turns",
+      "scenarios_passed": 2,
+      "turns_passed_raw": 11,
+      "turns_passed_excluding_harness_typo": 12,
+      "llm_calls_ok": "122/122",
+      "exhausted_calls": 0,
+      "failovers": 88,
+      "avg_input_tokens": 3695,
+      "max_input_tokens": 6848,
+      "cached_tokens": 22922,
+      "dominant_reasoning_model": "gemini:gemini-3.1-flash-lite (47/122), gemini-3.5-flash-lite (19/122)",
+      "db_diffs": 0,
+      "leftovers": { "socratic_workflows": 0, "workspace_working_sets": 0, "workspace_turn_memory": 0 }
+    }
+  },
+  "provider_shift": {
+    "trigger": "Cloudflare @cf/openai/gpt-oss-120b hit HTTP 429 (10,000 daily neuron cap) in Run 2",
+    "effect": "57.4% of Run 2 calls (70/122) routed to Google Gemini instead of Cloudflare, exposing unguarded engine seams"
+  },
+  "divergent_turns": [
+    {
+      "turn_id": "WS3-WHOL / T2",
+      "classification": "SAME_CAUSE_DIFFERENT_OUTCOME",
+      "r1": { "provider": "cloudflare:@cf/openai/gpt-oss-120b", "ws_rows": 24, "upgraded": "2/10", "math_ok": true },
+      "r2": { "provider": "gemini:gemini-3.1-flash-lite", "ws_rows": 13, "upgraded": "4/10", "math_ok": false, "corrupted_rows": ["ACC-1006: 12000->18750 (15000*1.25)", "ACC-1011: 5600->25000 (20000*1.25)"] },
+      "surgical_anchors": [
+        "backend/src/services/engine/workspaceAgent.js:773",
+        "backend/src/services/engine/workspaceAgent.js:349",
+        "backend/src/services/engine/actionCompiler.js:151-527"
+      ],
+      "root_cause": "Unanchored T1->T2 working-set count + soft SQL-FIRST MATH prompt + no server-side arithmetic check; Gemini pivoted onto Q4 VIP Brief batch and shifted adjacent credit_limit values during mental * 1.25 math.",
+      "fix_ids": ["FIX-07"]
+    },
+    {
+      "turn_id": "WS3-WHOL / T3",
+      "classification": "NEW_FAILURE_ON_RETEST",
+      "r1": { "provider": "cloudflare:@cf/openai/gpt-oss-120b + groq:qwen/qwen3.8-27b", "stages": "PREVIEW_READY->EXECUTED", "emails": 2 },
+      "r2": { "provider": "gemini:gemini-3.1-flash-lite + gemini:gemini-3.5-flash-lite", "stages": "CLARIFICATION_REQUIRED->RESOLVED->CLARIFICATION_REQUIRED", "emails": 0, "forced": true },
+      "surgical_anchors": [
+        "backend/src/services/engine/workspaceAgent.js:685-690",
+        "backend/src/services/engine/workspaceAgent.js:1456-1475",
+        "backend/src/services/engine/workspaceAgent.js:1559-1645"
+      ],
+      "root_cause": "activeTools strips request_clarification on isTurn2Resolution but NOT on email_only turns, allowing Gemini to re-open T2 arrears conflict; Turn 2 then hit MAX_STEPS and fell back into CLARIFICATION_REQUIRED.",
+      "fix_ids": ["FIX-04", "FIX-06"]
+    },
+    {
+      "turn_id": "WS4-MED / T2",
+      "classification": "SAME_CAUSE_DIFFERENT_OUTCOME",
+      "r1": { "provider": "cloudflare/qwen/gemini-3-flash/llama-3.3", "failed_stage": "Turn 2 resolveSocraticWorkflow", "error_code": "NOOP_UPDATE_REJECTED", "noop_count": 2, "latency_ms": 146583 },
+      "r2": { "provider": "groq:qwen/qwen3.8-27b + gemini:gemini-3.1-flash-lite", "failed_stage": "Turn 1 executeWorkspaceOperation", "error_code": "NOOP_UPDATE_REJECTED", "noop_count": 1, "latency_ms": 14036 },
+      "surgical_anchors": [
+        "backend/src/services/engine/actionCompiler.js:514-527",
+        "backend/src/services/engine/workspaceAgent.js:1352-1384"
+      ],
+      "root_cause": "NOOP_UPDATE_REJECTED throws HTTP 400; workspaceAgent retries only when step < effectiveMaxSteps with a generic hint lacking live DB values, then re-throws compileErr at L1383 aborting the turn.",
+      "fix_ids": ["FIX-05"]
+    },
+    {
+      "turn_id": "WS4-MED / T3",
+      "classification": "NEW_FAILURE_ON_RETEST",
+      "r1": { "provider": "cloudflare:@cf/openai/gpt-oss-120b", "stages": "CLARIFICATION_REQUIRED->RESOLVED->PREVIEW_READY->EXECUTED", "emails": 2 },
+      "r2": { "provider": "gemini:gemini-3.5-flash-lite + groq:openai/gpt-oss-120b", "stages": "CONVERSATIONAL", "emails": 0 },
+      "surgical_anchors": [
+        "backend/src/services/engine/workspaceAgent.js:809-817",
+        "backend/src/services/engine/workspaceAgent.js:1383"
+      ],
+      "root_cause": "Direct cascade from WS4-MED / T2 Turn-1 abort leaving recent_committed_mutations empty; allowTruthfulEmptyEmailExit legitimately permitted Groq to state zero approved transfers exist.",
+      "fix_ids": ["FIX-05"]
+    },
+    {
+      "turn_id": "BLIND-8-CUSTOMER-BKASH / T4",
+      "classification": "DIFFERENT_CAUSE_DIFFERENT_OUTCOME",
+      "r1": { "provider": "cloudflare:@cf/openai/gpt-oss-120b", "stages": "CLARIFICATION_REQUIRED->RESOLVED->CLARIFICATION_REQUIRED", "real_assertions_passed": false, "note": "Hallucinated B-501 Replacement Swap option + Turn-2 MAX_STEPS loop" },
+      "r2": { "provider": "groq:qwen/qwen3.8-27b + gemini:gemini-3.1-flash-lite", "stages": "CLARIFICATION_REQUIRED->RESOLVED->PREVIEW_READY->EXECUTED", "real_assertions_passed": "5/5", "refund_status_after": "Processed (Split: 10,000 bKash, 1,800 Bank Transfer)", "emailed": ["tasfia.r@example.com"], "only_failure": "harness typo rules_mode_force_injected" },
+      "surgical_anchors": [
+        "backend/tests/extensive_6ws_test_suite.js:321-331",
+        "backend/tests/extensive_6ws_test_suite.js:1970",
+        "backend/tests/extensive_6ws_test_suite.js:2036",
+        "backend/src/services/engine/workspaceAgent.js:1456-1475"
+      ],
+      "root_cause": "R2 executed 100% accurately; sole failed assertion was the test harness reading t.initial?.telemetry?.rules_mode instead of compactResponse()'s flattened t.initial?.rules_mode.",
+      "fix_ids": ["FIX-04", "FIX-08"]
+    }
+  ],
+  "static_p0_and_consistent_defects": [
+    { "turn_id": "WS5-RBS / T2, T3", "classification": "SAME_CAUSE_SAME_OUTCOME", "surgical_anchors": ["backend/src/services/engine/workspaceAgent.js:1456-1475", "backend/src/services/engine/workspaceAgent.js:1559-1645"], "fix_ids": ["FIX-04"] },
+    { "turn_id": "BLIND-8-CUSTOMER-BKASH / T3", "classification": "SAME_CAUSE_SAME_OUTCOME", "surgical_anchors": ["backend/src/services/engine/workspaceAgent.js:1162", "backend/src/services/engine/workspaceAgent.js:39-49", "backend/src/services/rules/workspaceRulesService.js:294-308"], "fix_ids": ["FIX-01", "FIX-08"] },
+    { "turn_id": "BLIND-8-CUSTOMER-BKASH / T1", "classification": "PASSED_ON_RETEST_LATENT_BUG", "surgical_anchors": ["backend/src/services/engine/workspaceAgent.js:1479-1483", "backend/src/services/engine/workspaceAgent.js:842-843"], "fix_ids": ["FIX-02"] },
+    { "turn_id": "WS6A-APEX / T3", "classification": "PASSED_ON_RETEST_LATENT_BUG", "surgical_anchors": ["backend/src/services/engine/intentGate.js:285-295"], "fix_ids": ["FIX-03"] }
+  ],
+  "remediation_plan": [
+    { "priority": "P0", "fix_id": "FIX-01", "file": "backend/src/services/engine/workspaceAgent.js", "line_range": "1162", "exact_change": "Replace .slice(0, 400) on fetch_workspace_rules resolved_content with chunk-aware compaction (<= 1800 chars) preserving Option A/B clauses.", "affects": ["BLIND-8 / T3"] },
+    { "priority": "P0", "fix_id": "FIX-02", "file": "backend/src/services/engine/workspaceAgent.js", "line_range": "1479-1483", "exact_change": "Wrap MAX_STEPS forced_termination fallbackMessage in sanitizeCustomerReply(fallbackMessage, gate.allTables, customerContext) when isCustomer === true.", "affects": ["BLIND-8 / T1"] },
+    { "priority": "P0", "fix_id": "FIX-03", "file": "backend/src/services/engine/intentGate.js", "line_range": "285-295", "exact_change": "Promote mode to ACTION when !isCustomer && EMAIL_VERB_RE.test(cleanPrompt) regardless of fast-tier model output.", "affects": ["WS6A-APEX / T3"] },
+    { "priority": "P1", "fix_id": "FIX-04", "file": "backend/src/services/engine/workspaceAgent.js", "line_range": "1456-1475, 1559-1645", "exact_change": "Forbid returning CLARIFICATION_REQUIRED when isTurn2Resolution is true; run 1 bounded stage_action_plan-only pass or return a clear terminal error.", "affects": ["WS5-RBS / T2, T3", "WS3-WHOL / T3", "BLIND-8 / T4"] },
+    { "priority": "P1", "fix_id": "FIX-05", "file": "backend/src/services/engine/workspaceAgent.js", "line_range": "1352-1384", "exact_change": "On NOOP_UPDATE_REJECTED from actionCompiler.js:514-527, include live DB row values/pending candidates in the retry observation and avoid silent abort without a corrective retry.", "affects": ["WS4-MED / T2", "WS4-MED / T3"] },
+    { "priority": "P1", "fix_id": "FIX-06", "file": "backend/src/services/engine/workspaceAgent.js", "line_range": "685-690, 763", "exact_change": "When gate.actionSubtype === 'email_only', omit request_clarification from activeTools and instruct drafting strictly from committed/queried rows without re-opening mutation policy rules.", "affects": ["WS3-WHOL / T3"] },
+    { "priority": "P1", "fix_id": "FIX-07", "file": "backend/src/services/engine/workspaceAgent.js, backend/src/services/engine/actionCompiler.js, backend/src/services/llm/tokenBudgetService.js", "line_range": "773, 151-527", "exact_change": "Enforce SQL-computed values for relative numeric updates (e.g., ROUND(col * factor, 2)) and tighten enforceTokenBudget so peak failover payloads stay <= 4500 input tokens.", "affects": ["WS3-WHOL / T2", "WS6A-APEX / T2"] },
+    { "priority": "P2", "fix_id": "FIX-08", "file": "backend/tests/extensive_6ws_test_suite.js", "line_range": "1970, 2036", "exact_change": "Read t.initial?.rules_mode instead of t.initial?.telemetry?.rules_mode to match compactResponse() output at lines 321-331.", "affects": ["BLIND-8 / T3", "BLIND-8 / T4"] }
+  ],
+  "verification_gate": [
+    "npm run typecheck --prefix backend",
+    "npm test --prefix backend (with new unit tests covering FIX-01..FIX-05)",
+    "node --import tsx tests/extensive_6ws_test_suite.js --only=WS3-WHOL,WS4-MED,WS5-RBS,BLIND-8-CUSTOMER-BKASH",
+    "Full 8/8 sweep confirming 0 DB diffs and 0/0/0 ext6ws leftovers"
+  ]
+}
+```
