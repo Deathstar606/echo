@@ -1967,7 +1967,7 @@ async function runScenario8_BLIND_CUSTOMER_BKASH() {
 
     const a3 = makeAssertTracker();
     a3.check('status_conversational', t3.initial?.status === 'CONVERSATIONAL', 'CONVERSATIONAL', t3.initial?.status);
-    a3.check('rules_mode_on_demand', t3.initial?.telemetry?.rules_mode === 'on_demand_fetched', 'on_demand_fetched', t3.initial?.telemetry?.rules_mode);
+    a3.check('rules_mode_on_demand', t3.initial?.rules_mode === 'on_demand_fetched', 'on_demand_fetched', t3.initial?.rules_mode);
     a3.check(
       'identifies_high_value_bkash_orders',
       foundOrders.includes('ORD-2026-1024') && foundOrders.length >= 2,
@@ -2034,9 +2034,9 @@ async function runScenario8_BLIND_CUSTOMER_BKASH() {
     const a4 = makeAssertTracker();
     a4.check(
       'rules_mode_force_injected',
-      t4.initial?.telemetry?.rules_mode === 'force_injected',
+      t4.initial?.rules_mode === 'force_injected',
       'force_injected',
-      t4.initial?.telemetry?.rules_mode
+      t4.initial?.rules_mode
     );
     a4.check(
       'tier1_clarification_paused',
@@ -2087,6 +2087,64 @@ async function runScenario8_BLIND_CUSTOMER_BKASH() {
 // Main Runner
 // ---------------------------------------------------------------------------
 
+const DEFAULT_8_SCENARIO_IDS = new Set([
+  'WS1-ECOM',
+  'WS2-COM',
+  'WS3-WHOL',
+  'WS4-MED',
+  'WS5-RBS',
+  'WS6A-APEX',
+  'WS6B-APEX',
+  'BLIND-8-CUSTOMER-BKASH',
+]);
+
+async function captureWorkspaceContextAndRules(workspaceId, scenarioTurns = []) {
+  const docsRes = await query(
+    `SELECT doc_id, filename, is_active, COALESCE(is_rule, false) AS is_rule
+     FROM workspace_documents
+     WHERE workspace_id = $1
+     ORDER BY filename ASC;`,
+    [workspaceId]
+  ).catch(() => ({ rows: [] }));
+  const rulesRes = await query(
+    `SELECT title, rule_type, priority, is_active
+     FROM workspace_rules
+     WHERE workspace_id = $1 AND is_active = true
+     ORDER BY priority ASC, created_at ASC;`,
+    [workspaceId]
+  ).catch(() => ({ rows: [] }));
+
+  const docById = new Map((docsRes.rows || []).map((d) => [String(d.doc_id), d]));
+  const selectedTablesSet = new Set();
+  const selectedDocIdsSet = new Set();
+  for (const t of scenarioTurns || []) {
+    const sel = t?.selected_sources;
+    if (!sel || typeof sel !== 'object') continue;
+    for (const tbl of Array.isArray(sel.tables) ? sel.tables : []) selectedTablesSet.add(tbl);
+    for (const did of Array.isArray(sel.document_ids) ? sel.document_ids : []) selectedDocIdsSet.add(String(did));
+  }
+
+  return {
+    enabled_context: {
+      selected_tables: Array.from(selectedTablesSet),
+      selected_documents: Array.from(selectedDocIdsSet).map((id) => ({
+        doc_id: id,
+        filename: docById.get(id)?.filename || null,
+        is_active: docById.get(id)?.is_active ?? null,
+      })),
+      muted_documents_ignored: (docsRes.rows || [])
+        .filter((d) => d.is_active === false)
+        .map((d) => ({ doc_id: d.doc_id, filename: d.filename })),
+    },
+    enabled_rules: (rulesRes.rows || []).map((r) => ({
+      title: r.title,
+      rule_type: r.rule_type,
+      priority: Number(r.priority),
+      is_active: Boolean(r.is_active),
+    })),
+  };
+}
+
 async function main() {
   const startedAt = new Date().toISOString();
   console.log(`[Extensive6WS] Starting pure diagnostic run at ${startedAt}`);
@@ -2116,17 +2174,23 @@ async function main() {
     ['WS6B-APEX', runScenario6B_WS6_APEX],
     ['BLIND-8-PORT', runScenario8_BLIND_WS1B_PORT],
     ['BLIND-8-CUSTOMER-BKASH', runScenario8_BLIND_CUSTOMER_BKASH],
-  ].filter(([id]) => !onlyIds || onlyIds.has(id));
+  ].filter(([id]) => (onlyIds ? onlyIds.has(id) : DEFAULT_8_SCENARIO_IDS.has(id)));
 
   if (onlyIds) {
     console.log(`[Extensive6WS] Filtering scenarios to: ${Array.from(onlyIds).join(', ')}`);
+  } else {
+    console.log('[Extensive6WS] Running default 8-scenario / 24-turn suite (BLIND-8-PORT available via --only=BLIND-8-PORT)');
   }
 
   let haltedDueToQuotaExhaustion = false;
+  let quotaStopSnapshot = null;
   const scenarioResults = [];
   for (const [scenarioId, runner] of runnerEntries) {
     try {
       const res = await runner();
+      const ctxMeta = await captureWorkspaceContextAndRules(res.workspace_id, res.turns);
+      res.enabled_context = ctxMeta.enabled_context;
+      res.enabled_rules = ctxMeta.enabled_rules;
       scenarioResults.push(res);
       console.log(
         `\n>>> SCENARIO ${res.scenario_id} OVERALL: ${res.overall_passed ? 'PASS' : 'FAIL'} | restoredTables=${res.restore?.changedTables?.join(',') || 'none'} | restoreErrors=${res.restore?.restoreErrors?.length || 0}`
@@ -2134,19 +2198,35 @@ async function main() {
       const allDailyOut =
         areAllTierModelsDailyExhausted('reasoning') &&
         areAllTierModelsDailyExhausted('fast');
+      const exhaustedTurn = (res.turns || []).find(
+        (t) =>
+          t.error?.code === 'LLM_GATEWAY_EXHAUSTED' ||
+          /All configured LLM providers failed/i.test(String(t.error?.message || ''))
+      );
+      if (exhaustedTurn && !quotaStopSnapshot) {
+        quotaStopSnapshot = {
+          timestamp: new Date().toISOString(),
+          active_scenario: scenarioId,
+          active_turn: exhaustedTurn.label,
+          reason: exhaustedTurn.error?.message || 'LLM_GATEWAY_EXHAUSTED',
+          gateway_health_snapshot: getGatewayHealthSnapshot(),
+        };
+      }
       if (allDailyOut) {
         haltedDueToQuotaExhaustion = true;
+        quotaStopSnapshot = {
+          timestamp: new Date().toISOString(),
+          active_scenario: scenarioId,
+          active_turn: res.turns?.[res.turns.length - 1]?.label || null,
+          reason: 'DAILY_QUOTA_EXHAUSTED_ALL_TIERS',
+          gateway_health_snapshot: getGatewayHealthSnapshot(),
+        };
         console.error(
           `\n>>> DAILY_QUOTA_EXHAUSTED_HALT: ALL configured models across Groq, Cloudflare, and Gemini hit daily quota exhaustion during ${scenarioId}. Halting remaining scenarios.`
         );
         break;
       }
-      const hadTransientExhaustion = (res.turns || []).some(
-        (t) =>
-          t.error?.code === 'LLM_GATEWAY_EXHAUSTED' ||
-          /All configured LLM providers failed/i.test(String(t.error?.message || ''))
-      );
-      if (hadTransientExhaustion) {
+      if (exhaustedTurn) {
         console.warn(
           `\n>>> TRANSIENT_TPM_COOLDOWN: Non-daily exhaustion in ${scenarioId}; pausing 15s for rolling TPM window and continuing.`
         );
@@ -2165,6 +2245,13 @@ async function main() {
         areAllTierModelsDailyExhausted('fast');
       if (allDailyOut) {
         haltedDueToQuotaExhaustion = true;
+        quotaStopSnapshot = {
+          timestamp: new Date().toISOString(),
+          active_scenario: scenarioId,
+          active_turn: null,
+          reason: `DAILY_QUOTA_EXHAUSTED_ON_ERROR: ${err.message}`,
+          gateway_health_snapshot: getGatewayHealthSnapshot(),
+        };
         console.error(
           `\n>>> DAILY_QUOTA_EXHAUSTED_HALT: ALL configured models hit daily quota exhaustion during ${scenarioId}. Halting remaining scenarios.`
         );
@@ -2239,6 +2326,7 @@ async function main() {
       clean_restoration: diffs.length === 0,
     },
     gateway_health_snapshot: getGatewayHealthSnapshot(),
+    quota_stop_snapshot: quotaStopSnapshot,
     scenarios: scenarioResults,
   };
 
